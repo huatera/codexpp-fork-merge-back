@@ -190,12 +190,12 @@ function resumeParents(frames){
   return parents;
 }
 
-function verifyResumeIndex(db,src,turn){
+function verifyResumeIndex(db,src,turn,rollout){
   const f=src.frames.get(turn);
   const r=db.prepare(`SELECT first_user_item_id,root_turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?`)
-    .get(src.rolloutId,turn);
+    .get(rollout,turn);
   const rows=db.prepare(`SELECT item_id,item_type,rollout_ordinal FROM thread_items
-    WHERE thread_id=? AND turn_id=? AND item_type!='reasoning' ORDER BY rollout_ordinal`).all(src.rolloutId,turn);
+    WHERE thread_id=? AND turn_id=? AND item_type!='reasoning' ORDER BY rollout_ordinal`).all(rollout,turn);
   const expected=[...f.times,...Array.from(f.cards,([id,row])=>({id,type:row.payload.item.type,
     ordinal:row.ordinal,thread:row.payload.thread_id,turn:row.payload.turn_id}))]
     .sort((a,b)=>a.ordinal-b.ordinal);
@@ -309,33 +309,41 @@ function localTarget(dst){
 
 // Bind each retained prefix to its own physical index. The next edit can
 // discard a whole turn and reuse its ordinal, including in a compressed file.
-function verifySegments(db,t,state){
-  localTarget(t);
+function segmentIndex(db,t,state,label){
   const turns=db.prepare(`SELECT turn_id,rollout_ordinal,rollout_end_ordinal,status,rollout_byte_offset,rollout_end_byte_offset
     FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal`);
-  const projection=[],indexed=[];
+  const projection=[];
   for(const segment of t.chain){
     const {file,cut,meta,retained}=segment;
     const cursor=state.get(file.rolloutId);
     const limit=cut?.end_ordinal_exclusive??cursor?.next_rollout_ordinal;
-    const bytes=cut?.end_byte_offset??t.size;
+    // The native index uses decoded byte positions, not the .zst size.
+    const bytes=cut?.end_byte_offset??(file.compressed?retained?.bytes:t.size);
     const all=turns.all(file.rolloutId);
     const rows=all.filter(r=>r.rollout_ordinal<limit);
     const omitted=all[rows.length];
+    check(meta.history_mode==='paginated'&&file.id===t.id&&meta.id===t.id,
+      `${label}历史片段的格式或归属不一致，无法离线合并。`);
     check(cursor&&Number.isSafeInteger(limit)&&limit>meta.firstOrdinal&&cursor.next_rollout_ordinal>=limit&&
       cursor.next_rollout_byte_offset>=bytes&&
       (cursor.next_rollout_ordinal===limit?cursor.next_rollout_byte_offset===bytes:!!cut&&cursor.next_rollout_byte_offset>bytes),
-      '主对话片段的原生索引尚未同步，请先打开主对话。');
+      `${label}片段（起始序号 ${meta.firstOrdinal}）的原生索引尚未同步，请先打开${label}。`);
     check(!omitted||cut&&omitted.rollout_ordinal===limit&&omitted.rollout_byte_offset===bytes,
-      '主对话历史片段的截断位置与下一回合的字节位置不一致。');
+      `${label}历史片段的截断位置与下一回合的字节位置不一致。`);
     if(!t.checkpoint){
       check(retained?.valid&&retained.bytes===bytes&&retained.next===limit,
-        '主对话历史片段的字节位置或序号不连续，无法离线合并。');
-      check(matchBoundaries(segment,rows,true),'主对话片段的回合边界或状态与原生索引不一致。');
+        `${label}历史片段的字节位置或序号不连续，无法离线合并。`);
+      check(matchBoundaries(segment,rows,true),`${label}片段的回合边界或状态与原生索引不一致。`);
     }
     projection.push({id:file.rolloutId,first:meta.firstOrdinal,limit,bytes,rows,cursor});
-    indexed.push(...rows);
   }
+  return projection;
+}
+
+function verifySegments(db,t,state){
+  localTarget(t);
+  const projection=segmentIndex(db,t,state,'主对话');
+  const indexed=projection.flatMap(part=>part.rows);
   const last=indexed.at(-1);
   t.projection=sha(JSON.stringify(projection));
   if(t.checkpoint){
@@ -399,14 +407,16 @@ export async function verifyTimeline(home,src,dst,context,exceptions=[]){
         dst.turns=new Set(t.chain.flatMap(({file})=>turns.all(file.rolloutId,Number.MAX_SAFE_INTEGER)).map(r=>r.turn_id));
         continue;
       }
-      const indexed=t.chain.flatMap(({file,cut})=>{
+      const parts=t===src&&exceptions.length&&(t.chain.length>1||t.compressed)?
+        segmentIndex(db,t,state,'来源会话'):null;
+      const indexed=t.chain.flatMap(({file,cut},i)=>{
         const limit=cut?.end_ordinal_exclusive??Number.MAX_SAFE_INTEGER;
-        const rows=turns.all(file.rolloutId,limit);
+        const rows=parts?parts[i].rows:turns.all(file.rolloutId,limit);
         const closed=rows.every(r=>r.rollout_end_ordinal!=null&&r.rollout_end_ordinal<limit&&
           ['completed','failed','interrupted'].includes(r.status));
         check(closed||t===dst&&matchBoundaries(t.chain[0],rows),'原生回合尚未结束或截断位置不完整。');
         if(t===dst)t.superseded=rows.filter(r=>r.status==='inProgress').length;
-        return rows;
+        return parts?rows.map(r=>({...r,part:parts[i]})):rows;
       });
       const ids=[...t.turns];
       check(indexed.length===ids.length&&indexed.every((r,i)=>r.turn_id===ids[i]),
@@ -419,20 +429,27 @@ export async function verifyTimeline(home,src,dst,context,exceptions=[]){
         }),'来源回合的边界或中断状态与原生索引不一致。');
         if(exceptions.length){
           const card=db.prepare(`SELECT turn_id,item_type,rollout_ordinal FROM thread_items WHERE thread_id=? AND item_id=?`);
-          const cursor=state.get(src.rolloutId);
-          check(src.chain.length===1&&cursor?.next_rollout_byte_offset===src.size&&cursor.next_rollout_ordinal===src.lastOrdinal+1,
-            '来源特殊工具记录的索引未同步，请先打开来源会话。');
-          const ends=new Map(indexed.map(r=>[r.turn_id,r.rollout_end_ordinal]));
+          if(!parts){
+            const cursor=state.get(src.rolloutId);
+            check(cursor?.next_rollout_byte_offset===src.size&&cursor.next_rollout_ordinal===src.lastOrdinal+1,
+              '来源特殊工具记录的索引未同步，请先打开来源会话。');
+          }
+          const byTurn=new Map(indexed.map(r=>[r.turn_id,r]));
           for(const {id,turn,ordinal,reason} of exceptions){
-            check(ends.has(turn)&&ends.get(turn)===src.frames.get(turn)?.end.ordinal,
+            const row=byTurn.get(turn);
+            check(row&&row.rollout_end_ordinal===src.frames.get(turn)?.end.ordinal,
               '来源特殊工具所在回合的结束位置与索引不一致。');
+            // An edit can reuse the ordinal of a discarded turn. Look up
+            // exceptions in the physical file that owns this retained turn.
+            const rollout=row.part?.id??src.rolloutId;
             if(reason==='resume'){
-              verifyResumeIndex(db,src,turn);
+              verifyResumeIndex(db,src,turn,rollout);
               continue;
             }
-            const rows=card.all(src.rolloutId,id);
+            const rows=card.all(rollout,id);
             const match=rows[0];
             check(ordinal==null?!rows.length:rows.length===1&&match.turn_id===turn&&
+              (!row.part||ordinal>=row.part.first&&ordinal<row.part.limit)&&
               match.item_type==='commandExecution'&&match.rollout_ordinal===ordinal,
               '来源工具卡片与原生索引不一致，未写入。');
           }

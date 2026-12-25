@@ -72,7 +72,10 @@ async function lines(path, start, end, visit, measure=false) {
   if(compressed)raw.on('error',err=>input.destroy(err));
   input.setEncoding('utf8');
   const reader = createInterface({input,crlfDelay:Infinity});
-  let offset=start;
+  let offset=start,decoded=0;
+  // readline strips delimiters, including the distinction between a final
+  // newline and EOF. Check the actual decoded length on compressed sources.
+  if(measure&&compressed)input.on('data',chunk=>{decoded+=Buffer.byteLength(chunk);});
   try {
     for await (const line of reader) {
       const begin=offset;
@@ -88,6 +91,7 @@ async function lines(path, start, end, visit, measure=false) {
     if(compressed){raw.unpipe(input);input.destroy();}
     raw.destroy();
   }
+  return decoded;
 }
 
 function checkMeta(file,type,meta) {
@@ -221,7 +225,7 @@ async function replay(chain,visit,measure=false) {
     const end=cut&&!file.compressed?cut.end_byte_offset:before.size;
     check(end<=before.size,'会话历史片段不完整，未写入。');
     if(measure)segment.retained={bytes:0,next:meta.firstOrdinal,valid:true};
-    await lines(file.path,0,end,(row,begin,offset)=>{
+    const decoded=await lines(file.path,0,end,(row,begin,offset)=>{
       if(cut && row.ordinal>=cut.end_ordinal_exclusive) {
         check(file.compressed,'历史片段的结束位置不一致，未写入。');
         return false;
@@ -242,6 +246,8 @@ async function replay(chain,visit,measure=false) {
       if(visit(row,segment,begin,offset)===false){done=true;return false;}
     },measure);
     if(done)return;
+    if(measure&&file.compressed&&(cut?decoded<cut.end_byte_offset:decoded!==segment.retained.bytes))
+      segment.retained.valid=false;
     check(!first && (!cut||last===cut.end_ordinal_exclusive-1),'历史片段缺失，未写入。');
     expected=cut?.end_ordinal_exclusive;
     check(sig(await stat(file.path))===sig(before),unchanged);
@@ -289,6 +295,7 @@ async function readThread(home,file,source,files,chain) {
   chain??=await segments(home,file,files);
   const meta=chain[0].meta,before=chain.at(-1).before;
   const state=await revision(home,file.id,chain,await files(),source);
+  const measure=chain.length>1||file.compressed;
   let turn='',running=false,lastStatus='',pendingImage,lastUser,waiting,lastOrdinal,boundary;
   const turns = new Set(), messages=[], callIds=new Set(),frames=new Map();
   const add = (role,text,phase,blocks) => {
@@ -322,12 +329,12 @@ async function readThread(home,file,source,files,chain) {
     if (type==='event_msg' && ['task_complete','turn_aborted'].includes(p.type)) {
       if (!p.turn_id || p.turn_id===turn){running=false;lastStatus=p.type;}
     }
+    if((!source||measure)&&type==='event_msg'&&['task_started','task_complete','turn_aborted'].includes(p.type)){
+      const boundary={id:p.turn_id,ordinal:row.ordinal,byte:p.type==='task_started'?begin:offset,status:p.type==='task_started'?'start':
+        p.type==='turn_aborted'?'interrupted':p.error?'failed':'completed'};
+      (segment.boundaries??=[]).push(boundary);
+    }
     if (!source) {
-      if(type==='event_msg'&&['task_started','task_complete','turn_aborted'].includes(p.type)){
-        const boundary={id:p.turn_id,ordinal:row.ordinal,byte:p.type==='task_started'?begin:offset,status:p.type==='task_started'?'start':
-          p.type==='turn_aborted'?'interrupted':p.error?'failed':'completed'};
-        (segment.boundaries??=[]).push(boundary);
-      }
       if(type==='response_item'&&p.call_id)callIds.add(p.call_id);
       return;
     }
@@ -365,7 +372,7 @@ async function readThread(home,file,source,files,chain) {
         if(automatic)boundary=messages[0];
       }
     }
-  },!source&&chain.length>1);
+  },measure);
   check(!running, `${source?'来源会话':'主对话'}仍在运行或上一轮未结束。请等两边都空闲后重试。`);
   const versions=chain.map(s=>[s.file.path,sig(s.before)]);
   return {...file,meta,turns,turn,messages,boundary,callIds,size:before.size,versions,chain,state,lastUser,lastStatus,frames,lastOrdinal};
