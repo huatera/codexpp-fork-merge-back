@@ -43,7 +43,9 @@ export function capture(frames,turn,row) {
   const late=f.end&&p.turn_id===turn&&p.item.type==='CommandExecution'&&
     p.item.source==='unified_exec_startup'&&p.item.status==='completed'&&row.ordinal>f.end.ordinal;
   if(f.end&&!late||p.turn_id&&p.turn_id!==turn)f.invalid=true;
-  if(['UserMessage','AgentMessage'].includes(p.item.type))f.times.push({timestamp:row.timestamp,ordinal:row.ordinal,
+  if(['UserMessage','AgentMessage'].includes(p.item.type)&&
+    (p.item.type==='UserMessage'||!Array.isArray(p.item.content)||
+      p.item.content.some(c=>typeof c.text==='string'&&c.text.trim())))f.times.push({timestamp:row.timestamp,ordinal:row.ordinal,
     id:p.item.id,type:p.item.type,thread:p.thread_id,turn:p.turn_id,
     ...trimFields(p,['started_at_ms','completed_at_ms'])});
   if(cards.has(p.item.type)){
@@ -680,7 +682,8 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
       const response=()=>push('response_item',{...p,id,internal_chat_message_metadata_passthrough:{turn_id:tid}},
         m.tool?{ordinal:m.ordinal,timestamp:clock?.timestamp||f.start.timestamp}:clock);
       if(p.type==='message'){
-        check(clock?.type===(user?'UserMessage':'AgentMessage'),'无法核对原生消息角色或顺序。');
+        check(clock?.type===(user?'UserMessage':'AgentMessage'),
+          `无法核对原生消息角色或顺序（回合 ${original}，条目 ${index+1}，预期 ${user?'UserMessage':'AgentMessage'}，实际 ${clock?.type??'缺失'}，序号 ${clock?.ordinal??'无'}）。`);
         const item=user?{type:'UserMessage',id,content:p.content.map(c=>c.type==='input_image'?
           {type:'image',image_url:c.image_url,...trimFields(c,['detail'])}:{type:'text',text:c.text,text_elements:[]})}:
           {type:'AgentMessage',id,content:[{type:'Text',text:m.text}],...trimFields(p,['phase'])};
@@ -749,7 +752,8 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
         if(clock)emitted.add(clock.payload.item.id);
       }
     }
-    check(textIndex===f.times.length,'无法核对原生消息顺序。');
+    check(textIndex===f.times.length,
+      `无法核对原生消息顺序（回合 ${original}，已匹配 ${textIndex}，原生记录 ${f.times.length}）。`);
     check(emitted.size===f.cards.size,'有工具卡片无法与调用逐条对应，原生合并已暂停。');
     envelope(f.end);
     // Parallel tools can finish in a different order than they were issued.
