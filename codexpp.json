@@ -4,7 +4,7 @@
     "codexpp": 1
   },
   "name": "分支合回",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "将链接续聊或 Fork 合回主对话。支持上下文追加、原生合并与原生补全。可为不同主对话排队，启动时按顺序逐项核对、备份和合回。保留来源，不重跑工具。",
   "renderer": [
     "renderer.js"

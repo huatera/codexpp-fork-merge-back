@@ -190,12 +190,16 @@ function resumeParents(frames){
   return parents;
 }
 
-function verifyResumeIndex(db,src,turn,rollout){
+function verifyFrameIndex(db,src,turn,rollout,imported=false){
+  const problem=imported?'来源会话中缺少字节位置的回合无法与已合回的原生消息和工具卡片核对。':
+    '自动续跑回合与来源原生索引不一致，未写入。';
   const f=src.frames.get(turn);
+  check(f?.end&&!f.invalid,problem);
   const r=db.prepare(`SELECT first_user_item_id,root_turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?`)
     .get(rollout,turn);
   const rows=db.prepare(`SELECT item_id,item_type,rollout_ordinal FROM thread_items
-    WHERE thread_id=? AND turn_id=? AND item_type!='reasoning' ORDER BY rollout_ordinal`).all(rollout,turn);
+    WHERE thread_id=? AND turn_id=? AND (? OR item_type!='reasoning') ORDER BY rollout_ordinal`)
+    .all(rollout,turn,Number(imported));
   const expected=[...f.times,...Array.from(f.cards,([id,row])=>({id,type:row.payload.item.type,
     ordinal:row.ordinal,thread:row.payload.thread_id,turn:row.payload.turn_id}))]
     .sort((a,b)=>a.ordinal-b.ordinal);
@@ -203,16 +207,22 @@ function verifyResumeIndex(db,src,turn,rollout){
   // A transplanted user turn has no turn_attribution. Codex can project
   // its root as NULL even though both envelopes identify the same root.
   // Only accept our deterministic first item, never a rootless retry.
-  const start=f.start.payload;
-  const mergedRoot=r?.root_turn_id===null&&firstUser&&firstUser===expected[0]&&
-    start.turn_attribution===undefined&&start.turn_id===turn&&start.root_turn_id===turn&&
-    f.end.payload.root_turn_id===turn&&firstUser.id===idFor([turn,0]);
-  check(r?.first_user_item_id===(firstUser?.id??null)&&(r.root_turn_id===turn||mergedRoot)&&rows.length===expected.length&&
+  const start=f.start.payload,a=start.turn_attribution;
+  const envelope=start.turn_id===turn&&start.root_turn_id===turn&&f.end.payload.root_turn_id===turn;
+  const mergedUser=envelope&&a===undefined&&firstUser&&firstUser===expected[0]&&firstUser.id===idFor([turn,0]);
+  if(imported){
+    const retry=envelope&&!firstUser&&a?.turn_trigger==='resume_interrupted_task'&&
+      a.turn_id===turn&&a.root_turn_id===turn&&a.parent_turn_id===null&&a.initiating_agent_path===null;
+    check(/^[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/.test(turn)&&
+      (mergedUser||retry)&&expected.length>0,problem);
+  }
+  check(r?.first_user_item_id===(firstUser?.id??null)&&(r.root_turn_id===turn||r.root_turn_id===null&&mergedUser)&&
+    rows.length===expected.length&&
     rows.every((row,i)=>{
       const item=expected[i];
       return item.thread===src.id&&item.turn===turn&&item.id===row.item_id&&item.ordinal===row.rollout_ordinal&&
         item.type[0].toLowerCase()+item.type.slice(1)===row.item_type;
-    }),'自动续跑回合与来源原生索引不一致，未写入。');
+    }),problem);
 }
 
 // The built-in script tool has no wrapper card. A nested command has its
@@ -273,17 +283,22 @@ async function injectedRange(file,offset,end,record){
 
 // A crash can leave an old start with no end. Accept only an exact match of
 // every boundary, with a subsequent start and a definitively closed last turn.
-function matchBoundaries({boundaries=[]},rows,measure=false){
+function matchBoundaries({boundaries=[]},rows,measure=false,verifyImported){
   let i=0;
   for(const [index,r] of rows.entries()){
     const start=boundaries[i++];
+    // Codex can project a previously merged turn with both byte offsets NULL.
+    // Only a closed source turn with an independently verified projection
+    // qualifies. Never substitute for a partial or contradictory offset.
+    const missing=measure&&verifyImported&&r.rollout_byte_offset===null&&r.rollout_end_byte_offset===null;
     if(start?.id!==r.turn_id||start.status!=='start'||start.ordinal!==r.rollout_ordinal||
-      measure&&start.byte!==r.rollout_byte_offset)return false;
-    if(r.status==='inProgress'&&r.rollout_end_ordinal===null&&index<rows.length-1&&
+      measure&&!missing&&start.byte!==r.rollout_byte_offset)return false;
+    if(!missing&&r.status==='inProgress'&&r.rollout_end_ordinal===null&&index<rows.length-1&&
       (!measure||r.rollout_end_byte_offset===null))continue;
     const end=boundaries[i++];
     if(!['completed','failed','interrupted'].includes(r.status)||end?.id!==r.turn_id||
-      end.status!==r.status||end.ordinal!==r.rollout_end_ordinal||measure&&end.byte!==r.rollout_end_byte_offset)return false;
+      end.status!==r.status||end.ordinal!==r.rollout_end_ordinal||measure&&!missing&&end.byte!==r.rollout_end_byte_offset)return false;
+    if(missing)verifyImported(r.turn_id);
   }
   return i===boundaries.length;
 }
@@ -309,7 +324,8 @@ function localTarget(dst){
 
 // Bind each retained prefix to its own physical index. The next edit can
 // discard a whole turn and reuse its ordinal, including in a compressed file.
-function segmentIndex(db,t,state,label){
+function segmentIndex(db,t,state,source=false){
+  const label=source?'来源会话':'主对话';
   const turns=db.prepare(`SELECT turn_id,rollout_ordinal,rollout_end_ordinal,status,rollout_byte_offset,rollout_end_byte_offset
     FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal`);
   const projection=[];
@@ -333,7 +349,8 @@ function segmentIndex(db,t,state,label){
     if(!t.checkpoint){
       check(retained?.valid&&retained.bytes===bytes&&retained.next===limit,
         `${label}历史片段的字节位置或序号不连续，无法离线合并。`);
-      check(matchBoundaries(segment,rows,true),`${label}片段的回合边界或状态与原生索引不一致。`);
+      const verifyImported=source?turn=>verifyFrameIndex(db,t,turn,file.rolloutId,true):null;
+      check(matchBoundaries(segment,rows,true,verifyImported),`${label}片段（起始序号 ${meta.firstOrdinal}）的回合边界或状态与原生索引不一致。`);
     }
     projection.push({id:file.rolloutId,first:meta.firstOrdinal,limit,bytes,rows,cursor});
   }
@@ -342,7 +359,7 @@ function segmentIndex(db,t,state,label){
 
 function verifySegments(db,t,state){
   localTarget(t);
-  const projection=segmentIndex(db,t,state,'主对话');
+  const projection=segmentIndex(db,t,state);
   const indexed=projection.flatMap(part=>part.rows);
   const last=indexed.at(-1);
   t.projection=sha(JSON.stringify(projection));
@@ -408,7 +425,7 @@ export async function verifyTimeline(home,src,dst,context,exceptions=[]){
         continue;
       }
       const parts=t===src&&exceptions.length&&(t.chain.length>1||t.compressed)?
-        segmentIndex(db,t,state,'来源会话'):null;
+        segmentIndex(db,t,state,true):null;
       const indexed=t.chain.flatMap(({file,cut},i)=>{
         const limit=cut?.end_ordinal_exclusive??Number.MAX_SAFE_INTEGER;
         const rows=parts?parts[i].rows:turns.all(file.rolloutId,limit);
@@ -443,7 +460,7 @@ export async function verifyTimeline(home,src,dst,context,exceptions=[]){
             // exceptions in the physical file that owns this retained turn.
             const rollout=row.part?.id??src.rolloutId;
             if(reason==='resume'){
-              verifyResumeIndex(db,src,turn,rollout);
+              verifyFrameIndex(db,src,turn,rollout);
               continue;
             }
             const rows=card.all(rollout,id);
