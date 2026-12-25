@@ -1,0 +1,43 @@
+{
+  "id": "fork-merge-back",
+  "engines": {
+    "codexpp": 1
+  },
+  "name": "分支合回",
+  "version": "1.7.1",
+  "description": "将链接续聊或 Fork 合回主对话。支持上下文追加、原生合并与原生补全。可为不同主对话排队，启动时按顺序逐项核对、备份和合回。保留来源，不重跑工具。",
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "backend": {
+    "script": "backend/main.mjs"
+  },
+  "keywords": [
+    "链接续聊",
+    "合并对话",
+    "Fork",
+    "合回主对话",
+    "会话合并"
+  ],
+  "preview": "assets/merge-cover.png",
+  "screenshots": [
+    "assets/merge-cover.png"
+  ],
+  "launch": {
+    "before": "backend/before.mjs",
+    "timeout": 30
+  },
+  "config": {
+    "inlineHistory": {
+      "type": "boolean",
+      "title": "在对话回合下显示合回记录",
+      "description": "关闭时可从「合并对话」的「合回记录」查看详情。长对话建议保持关闭。",
+      "default": false
+    }
+  },
+  "author": "huatera",
+  "homepage": "https://github.com/huatera/codexpp-fork-merge-back"
+}

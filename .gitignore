@@ -1,0 +1,14 @@
+/work/
+/node_modules/
+/extension-data/
+/native-backups/
+.env*
+*.sqlite*
+*.jsonl*
+*.bak
+*.zip
+*.tmp
+*.log
+pending-*.json
+merge-*.json
+native-*.json
