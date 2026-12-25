@@ -530,6 +530,7 @@ codexPlus.extension({
           if(p.native.contextOnly)body.append(node('div','fm-note','只合并新增回合。之前仅追加到上下文的记录不会转为原生回合。'));
           const notes=[];
           if(p.native.resumed)notes.push(`其中 ${p.native.resumed} 个回合为中断后自动续跑，不会新增用户消息。`);
+          if(p.native.inferred)notes.push(`来源有 ${p.native.inferred} 个旧回合缺少结束标记，已核对紧随其后的自动续跑，将按中断合入。`);
           if(p.native.scripts)notes.push(`${p.native.scripts} 次脚本调用原本没有独立卡片，调用和返回仅保留在上下文中。`);
           if(p.native.blocked)notes.push(`${p.native.blocked} 次命令在启动前被策略拒绝。保留调用和拒绝结果，不生成执行卡片。`);
           if(p.native.patchFailures)notes.push(`${p.native.patchFailures} 次补丁校验失败，原会话没有生成文件修改卡片。保留调用和失败回执。`);

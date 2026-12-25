@@ -7,7 +7,7 @@ import {createInterface} from 'node:readline';
 import {setTimeout as wait} from 'node:timers/promises';
 import * as zlib from 'node:zlib';
 import {attach, bundle, directUser, imageBlocks, richTool, signature, show, toolTypes} from './items.mjs';
-import {capture,maxNativeBytes,nativeBatch,nativeReceipt,projected,verifyTimeline} from './native.mjs';
+import {capture,inferInterruptions,maxNativeBytes,nativeBatch,nativeReceipt,projected,verifyTimeline} from './native.mjs';
 import {applyScheduled,launchDirectory,schedule} from './offline.mjs';
 import {cancel,conflict,queued,summary} from './queue.mjs';
 import {fileHash} from './files.mjs';
@@ -310,7 +310,7 @@ async function readThread(home,file,source,files,chain) {
   chain??=await segments(home,file,files);
   const meta=chain[0].meta,before=chain.at(-1).before;
   const state=await revision(home,file.id,chain,await files(),source);
-  const measure=chain.length>1||file.compressed;
+  const measure=source||chain.length>1||file.compressed;
   let turn='',running=false,lastStatus='',pendingImage,lastUser,waiting,lastOrdinal,boundary;
   const turns = new Set(), messages=[], callIds=new Set(),frames=new Map();
   const add = (role,text,phase,blocks) => {
@@ -344,7 +344,7 @@ async function readThread(home,file,source,files,chain) {
     if (type==='event_msg' && ['task_complete','turn_aborted'].includes(p.type)) {
       if (!p.turn_id || p.turn_id===turn){running=false;lastStatus=p.type;}
     }
-    if((!source||measure)&&type==='event_msg'&&['task_started','task_complete','turn_aborted'].includes(p.type)){
+    if(type==='event_msg'&&['task_started','task_complete','turn_aborted'].includes(p.type)){
       const boundary={id:p.turn_id,ordinal:row.ordinal,byte:p.type==='task_started'?begin:offset,status:p.type==='task_started'?'start':
         p.type==='turn_aborted'?'interrupted':p.error?'failed':'completed'};
       (segment.boundaries??=[]).push(boundary);
@@ -390,7 +390,8 @@ async function readThread(home,file,source,files,chain) {
   },measure);
   check(!running, `${source?'来源会话':'主对话'}仍在运行或上一轮未结束。请等两边都空闲后重试。`);
   const versions=chain.map(s=>[s.file.path,sig(s.before)]);
-  return {...file,meta,turns,turn,messages,boundary,callIds,size:before.size,versions,chain,state,lastUser,lastStatus,frames,lastOrdinal};
+  const inferred=source?inferInterruptions(frames):0;
+  return {...file,meta,turns,turn,messages,boundary,callIds,size:before.size,versions,chain,state,lastUser,lastStatus,frames,inferred,lastOrdinal};
 }
 
 function difference(src,dst,kind) {
@@ -814,7 +815,7 @@ function service({dataDir, sessions, sessionQuery},home) {
         const {record:r,exceptions}=await makeNative(p);
         native={key:r.key,turns:r.native.turns.length,internal:r.native.internal,terminal:r.native.terminal||0,contextOnly:p.contextOnly,
           targetBytes:p.dst.size,targetSegments:p.dst.chain.length,superseded:p.dst.superseded||0,
-          resumed:r.native.resumed||0,scripts:r.native.scripts||0,blocked:r.native.blocked||0,
+          resumed:r.native.resumed||0,inferred:r.native.inferred||0,scripts:r.native.scripts||0,blocked:r.native.blocked||0,
           late:exceptions.filter(e=>e.reason==='late').length,absent:exceptions.filter(e=>e.reason==='process').length,
           patchFailures:exceptions.filter(e=>e.reason==='patch').length,
           restore:!!p.context,failed:r.native.turns.filter(t=>t.status==='failed').length};

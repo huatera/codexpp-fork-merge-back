@@ -190,6 +190,33 @@ function absentActivity(m,p,result,frame,f,group){
   if(frame.status==='failed'&&builtin(p,'exec_command')&&runningSession(result))return 'process';
 }
 
+// A crash can leave the old turn open even though Codex explicitly resumed it.
+// Use the retry start as an exclusive bound, never as a claimed completion time.
+// This is only a candidate until verifyTimeline checks both physical index rows.
+export function inferInterruptions(frames){
+  const attributed=(f,trigger)=>{
+    const p=f.start.payload,a=p.turn_attribution;
+    return p.root_turn_id===p.turn_id&&a?.turn_trigger===trigger&&
+      a.turn_id===p.turn_id&&a.root_turn_id===p.turn_id&&a.parent_turn_id===null&&a.initiating_agent_path===null;
+  };
+  let prior,count=0;
+  for(const [turn,f] of frames){
+    if(prior&&!f.invalid&&!f.injected&&f.end&&f.end.payload.root_turn_id===turn&&
+      attributed(f,'resume_interrupted_task')&&!f.times.some(x=>x.type==='UserMessage')&&
+      (f.times.length||f.cards.size)&&prior.start.ordinal<f.start.ordinal&&f.start.ordinal<f.end.ordinal&&
+      Date.parse(prior.start.timestamp)<=Date.parse(f.start.timestamp)&&Date.parse(f.start.timestamp)<=Date.parse(f.end.timestamp)){
+      const id=prior.start.payload.turn_id;
+      prior.interruptedBy=turn;
+      prior.end={ordinal:f.start.ordinal,timestamp:f.start.timestamp,
+        payload:{type:'turn_aborted',turn_id:id,root_turn_id:id,reason:'interrupted'}};
+      count++;
+    }
+    const open=!f.end&&!f.invalid&&!f.injected&&attributed(f,'composer')&&f.times[0]?.type==='UserMessage';
+    prior=open&&[...(f.startedPatches??[])].every(id=>f.cards.get(id)?.payload.item.type==='FileChange')?f:null;
+  }
+  return count;
+}
+
 // A resumed task may contain only calls, or only an assistant answer.
 // An uninterrupted chain must start at a real user turn and pass through
 // failed/interrupted attempts, including retries with no visible content.
@@ -199,7 +226,7 @@ function resumeParents(frames){
   for(const [turn,f] of frames){
     const start=f.start.payload,a=start.turn_attribution;
     const user=f.times.some(x=>x.type==='UserMessage');
-    const continued=previous&&previous.end.ordinal<f.start.ordinal&&
+    const continued=previous&&(previous.end.ordinal<f.start.ordinal||previous.interruptedBy===turn)&&
       start.turn_id===turn&&start.root_turn_id===turn&&
       a?.turn_trigger==='resume_interrupted_task'&&a.turn_id===turn&&a.root_turn_id===turn&&
       a.parent_turn_id==null&&a.initiating_agent_path==null&&!user;
@@ -444,11 +471,24 @@ export async function verifyTimeline(home,src,dst,context,exceptions=[]){
         dst.turns=new Set(t.chain.flatMap(({file})=>turns.all(file.rolloutId,Number.MAX_SAFE_INTEGER)).map(r=>r.turn_id));
         continue;
       }
-      const parts=t===src&&exceptions.length&&(t.chain.length>1||t.compressed)?
+      const parts=t===src&&(t.inferred||exceptions.length&&(t.chain.length>1||t.compressed))?
         segmentIndex(db,t,state,true):null;
       const indexed=t.chain.flatMap(({file,cut},i)=>{
         const limit=cut?.end_ordinal_exclusive??Number.MAX_SAFE_INTEGER;
-        const rows=parts?parts[i].rows:turns.all(file.rolloutId,limit);
+        let rows=parts?parts[i].rows:turns.all(file.rolloutId,limit);
+        if(t===src&&t.inferred)rows=rows.map((r,j,segment)=>{
+          const f=t.frames.get(r.turn_id);
+          if(!f?.interruptedBy)return r;
+          const next=segment[j+1];
+          check(r.status==='inProgress'&&r.rollout_end_ordinal===null&&r.rollout_end_byte_offset===null&&
+            next?.turn_id===f.interruptedBy&&next.rollout_ordinal===f.end.ordinal&&
+            next.rollout_end_ordinal!=null&&next.rollout_end_byte_offset!=null,
+            '来源缺少结束标记，无法核对紧邻的自动续跑回合。');
+          verifyFrameIndex(db,t,r.turn_id,file.rolloutId);
+          verifyFrameIndex(db,t,next.turn_id,file.rolloutId);
+          // Normalize only the in-memory view used below, not the source index.
+          return {...r,status:'interrupted',rollout_end_ordinal:f.end.ordinal};
+        });
         const closed=rows.every(r=>r.rollout_end_ordinal!=null&&r.rollout_end_ordinal<limit&&
           ['completed','failed','interrupted'].includes(r.status));
         check(closed||t===dst&&matchBoundaries(t.chain[0],rows),'原生回合尚未结束或截断位置不完整。');
@@ -524,12 +564,17 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
   }
   const rows=[],turns=[],exceptions=[],parents=resumeParents(src.frames),verifiedChain=new Set();
   const terminals=new Map(),returned=new Set();
-  let internal=0,terminal=0,resumed=0,scripts=0,blocked=0;
+  let internal=0,terminal=0,resumed=0,scripts=0,blocked=0,inferred=0;
   for(const [original,group] of groups){
     const f=src.frames.get(original);
     const label=`来源第 ${turns.length+1} 个待合回回合`;
     check(original&&f?.start,original?`${label}缺少开始标记。`:'来源含未归属到原生回合的上下文，无法重建。');
-    check(f.end,`${label}缺少结束标记，无法重建。`);
+    check(f.end,`${label}缺少结束标记，且无法核实后续自动续跑。`);
+    if(f.interruptedBy){
+      check(groups.has(f.interruptedBy)&&parents.get(f.interruptedBy)===original,
+        `${label}缺少可一起合回的自动续跑回合。`);
+      inferred++;
+    }
     check(!f.injected,`${label}含单独追加的上下文，无法安全重建。`);
     check(!f.invalid,`${label}的开始、结束或工具卡片不一致，无法重建。`);
     const resume=!group.some(([m])=>m.role==='user');
@@ -681,6 +726,7 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
   check(suffix.length<maxNativeBytes,`含卡片的原生数据共 ${(suffix.length/1048576).toFixed(2)} MiB，须小于 32 MiB。`);
   const native={turns,internal,...(terminal?{terminal}:{}),digest:sha(suffix),bytes:suffix.length};
   if(resumed)native.resumed=resumed;
+  if(inferred)native.inferred=inferred;
   if(scripts)native.scripts=scripts;
   if(blocked)native.blocked=blocked;
   if(context)native.context={key:context.key,offset:context.offset};
