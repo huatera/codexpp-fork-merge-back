@@ -21,6 +21,22 @@ codexPlus.extension({
       try{return await Promise.race([ctx.backend.call(method,params,{timeout:24000}),deadline]);}
       finally{stop();}
     };
+    async function readTranscript(method,params,live){
+      const result=await call(method,params);
+      if(!result.transfer)return result;
+      const {id,length,count}=result.transfer,parts=[];
+      for(let offset=0;offset<length;){
+        if(!live())throw Error('预览已关闭。');
+        const part=await call('readChunk',{id,offset});
+        if(part?.offset!==offset||typeof part.text!=='string'||!part.text.length||offset+part.text.length>length)
+          throw Error('预览内容不完整，请重新打开。');
+        parts.push(part.text);
+        offset+=part.text.length;
+      }
+      const messages=JSON.parse(parts.join(''));
+      if(!Array.isArray(messages)||messages.length!==count)throw Error('预览记录数不一致，请重新打开。');
+      return {...result,messages};
+    }
     const svg=paths=>`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
     // Lucide icons, bundled for offline use.
     const icons={
@@ -371,8 +387,9 @@ codexPlus.extension({
       const load=frame('合回主对话',choose);
       load.body.append(node('div','fm-sub','正在核对来源和主对话…'));
       try {
-        const p=snapshot??await call('preview',{source,full,restore});
+        const p=snapshot??await readTranscript('preview',{source,full,restore},load.live);
         if(!load.live())return;
+        if(!snapshot&&p.appendError&&p.native)asNative=true;
         if(asNative&&!p.native)throw Error(p.nativeError||'历史已改变，请重新预览。');
         if(restore&&!p.native?.restore)throw Error('未能核对原上下文，请重新预览。');
         const {body,foot}=frame(restore?'补全原生回合':'预览合回',restore?()=>preview(source):choose,true);
@@ -396,6 +413,8 @@ codexPlus.extension({
         }
         if(linked)body.append(node('div','fm-note','链接续聊 · 目标来自新会话首条消息中的对话链接。'));
         const n=p.messages.length,v=p.revision;
+        if(p.appendError)body.append(node('div',asNative?'fm-note':'fm-problem fm-version',p.appendError+
+          (asNative?'已选择原生合并，内容未截断。':full&&(p.media||p.tools)?'可取消勾选工具和图片，仅预览文字。':'')));
         if(p.sideBoundary)body.append(node('div','fm-note',!n&&!p.merged&&!v?.turn?
           '这个分支只有系统分隔说明，没有新增对话。':'已跳过分支开头的系统分隔说明。'));
         if(v?.other){
@@ -414,6 +433,7 @@ codexPlus.extension({
           if(p.native.resumed)notes.push(`其中 ${p.native.resumed} 个回合为中断后自动续跑，不会新增用户消息。`);
           if(p.native.scripts)notes.push(`${p.native.scripts} 次脚本调用原本没有独立卡片，调用和返回仅保留在上下文中。`);
           if(p.native.blocked)notes.push(`${p.native.blocked} 次命令在启动前被策略拒绝。保留调用和拒绝结果，不生成执行卡片。`);
+          if(p.native.patchFailures)notes.push(`${p.native.patchFailures} 次补丁校验失败，原会话没有生成文件修改卡片。保留调用和失败回执。`);
           if(p.native.targetSegments>1)notes.push(`主对话共 ${p.native.targetSegments} 个片段，仅备份并替换最后一段，旧片段保持原样。`);
           if(p.native.absent)notes.push(`失败回合中有 ${p.native.absent} 次调用原本没有完成卡片，仅保留调用和返回。`);
           if(p.native.late)notes.push(`保留 ${p.native.late} 张在回合结束后到达的命令卡片。`);
@@ -435,9 +455,14 @@ codexPlus.extension({
         if(p.missing||p.unpaired)body.append(node('div','fm-problem fm-version',`已排除：${p.missing} 张不可用图片，${p.unpaired} 条不完整或不支持的工具记录。`));
         if(p.legacy)body.append(node('div','fm-note','旧版已合回部分不补写工具和图片。'));
         if(asNative)body.append(node('div','fm-problem fm-version','实验性离线合并。下次通过 Codex++ 启动时先备份，再替换主对话历史文件。主对话备份及工具结果可能包含敏感信息。不会重跑工具。'));
-        else if(n)body.append(node('div','fm-note',rich?'含工具参数和结果，可能包含敏感信息。仅追加至主对话上下文，不执行工具、不生成回复。':
+        else if(n&&!p.appendError)body.append(node('div','fm-note',rich?'含工具参数和结果，可能包含敏感信息。仅追加至主对话上下文，不执行工具、不生成回复。':
           full?'将以上文字追加至主对话上下文，保留来源会话，不生成新回复。':'只合回文字。本批次跳过的工具和图片之后不会自动补写。'));
         if(p.nativeError)body.append(node('div','fm-note',`原生合并不可用：${p.nativeError}`));
+        if(!asNative&&p.appendError){
+          foot.append(button('关闭',close));
+          if(p.native)foot.append(button('预览原生合并',()=>preview(source,true,true,false,p),'fm-primary','merge'));
+          return;
+        }
         let reviewed=false;
         const confirm=button(restore?'安排原生补全':asNative?'安排原生合并':`确认合回 ${n} 条`,()=>asNative?enqueue(p,reviewed):commit(p,reviewed),'fm-primary','merge');
         if(n&&(v?.other||asNative)){
@@ -511,7 +536,7 @@ codexPlus.extension({
       body.append(session('来源',r.source,short(r.source),'branch'),session('主对话',r.target,short(r.target),'merge'),
         node('div','fm-summary',`${date(r.time)} · ${countLabel(r)}`));
       try {
-        const item=await call('view',{key:r.key});
+        const item=await readTranscript('view',{key:r.key},live);
         if(!live())return;
         if(item.native)body.append(node('div','fm-note',`${nativeLabel(item)} · ${item.native} 个回合`+
           (item.verified?'':'。请打开主对话后再查看记录，暂勿重复合并。')),
@@ -541,7 +566,7 @@ codexPlus.extension({
         const status=node('div','fm-sub','正在核对记录…');
         details.append(status);
         try {
-          const {messages}=await call('view',{key:r.key});
+          const {messages}=await readTranscript('view',{key:r.key},()=>details.isConnected);
           if(details.isConnected)status.replaceWith(transcript(messages));
         } catch(e) { status.textContent=failure(e); }
       };

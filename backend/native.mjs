@@ -1,10 +1,11 @@
 import {createHash} from 'node:crypto';
 import {open} from 'node:fs/promises';
-import {join} from 'node:path';
+import {join,win32} from 'node:path';
 import {show,signature} from './items.mjs';
 import {maxTarget} from './files.mjs';
 
 export const sha=data=>createHash('sha256').update(data).digest('hex');
+export const maxNativeBytes=32*1024*1024;
 const check=(ok,reason)=>{if(!ok)throw Error(reason);};
 const idFor=seed=>sha(JSON.stringify(seed)).slice(0,32).replace(
   /^(.{8})(.{4}).(.{3}).(.{3})(.{12})$/,'$1-$2-5$3-8$4-$5');
@@ -28,6 +29,10 @@ export function capture(frames,turn,row) {
   if(['task_complete','turn_aborted'].includes(p.type)){
     if(f.end||p.turn_id!==turn)f.invalid=true;
     f.end=row;
+    return;
+  }
+  if(p.type==='item_started'&&p.item?.type==='FileChange'){
+    (f.startedPatches??=new Set()).add(p.item.id);
     return;
   }
   if(p.type!=='item_completed'||!p.item)return;
@@ -126,12 +131,43 @@ function blockedCommand(p,result){
   }catch{return false;}
 }
 
-// These two failed-turn outcomes have a call and result but no completed
-// activity. Never turn an attempted patch or an open process into a success.
-function absentActivity(p,result,namespace){
-  if(p.type==='custom_tool_call'&&p.name==='apply_patch'&&(!namespace||namespace==='functions')&&typeof result?.output==='string'&&
-    result.output.startsWith('apply_patch verification failed: '))return 'patch';
-  if(builtin(p,'exec_command')&&runningSession(result))return 'process';
+// A context mismatch can be followed by a successful retry in the same
+// turn. Compare the reported file and preimage with the attempted edit;
+// never open a path from a tool result or fabricate a FileChange.
+function patchMismatch(input,output){
+  const prefix='apply_patch verification failed: Failed to find expected lines in ';
+  if(!output.startsWith(prefix))return false;
+  const [header,...expected]=output.slice(prefix.length).replaceAll('\r\n','\n').trimEnd().split('\n');
+  if(!header.endsWith(':')||!expected.length)return false;
+  const file=win32.normalize(header.slice(0,-1)).toLowerCase();
+  const lines=input.replaceAll('\r\n','\n').trimEnd().split('\n');
+  if(lines[0]!=='*** Begin Patch'||lines.at(-1)!=='*** End Patch')return false;
+  let match=false,old=[];
+  const wanted='\n'+expected.join('\n')+'\n';
+  for(const line of lines){
+    if(line.startsWith('*** ')||line.startsWith('@@')){
+      if(match&&old.length&&('\n'+old.join('\n')+'\n').includes(wanted))return true;
+      old=[];
+      if(line.startsWith('*** ')){
+        const name=/^\*\*\* Update File: (.+)$/.exec(line)?.[1];
+        const path=name&&win32.normalize(name).toLowerCase();
+        match=!!path&&(file===path||!win32.isAbsolute(path)&&file.endsWith('\\'+path));
+      }
+    }else if(match&&(line.startsWith(' ')||line.startsWith('-')||!line))old.push(line.slice(1));
+  }
+  return false;
+}
+
+function absentActivity(m,p,result,frame,f,group){
+  if(p.type==='custom_tool_call'&&p.name==='apply_patch'&&
+    (!m.originalNamespace||m.originalNamespace==='functions')&&result?.type==='custom_tool_call_output'&&
+    typeof result.output==='string'&&result.output.startsWith('apply_patch verification failed: ')){
+    const [out]=group.find(([,item])=>item===result)??[];
+    check(out&&out.item.call_id===m.item.call_id&&f.start.ordinal<m.ordinal&&m.ordinal<out.ordinal&&
+      out.ordinal<f.end.ordinal&&!f.startedPatches?.has(m.item.call_id),'无法核对补丁校验结果与原生卡片。');
+    if(frame.status==='failed'||patchMismatch(p.input,result.output))return 'patch';
+  }
+  if(frame.status==='failed'&&builtin(p,'exec_command')&&runningSession(result))return 'process';
 }
 
 // A resumed task may contain only calls, or only an assistant answer.
@@ -164,7 +200,14 @@ function verifyResumeIndex(db,src,turn){
     ordinal:row.ordinal,thread:row.payload.thread_id,turn:row.payload.turn_id}))]
     .sort((a,b)=>a.ordinal-b.ordinal);
   const firstUser=f.times.find(x=>x.type==='UserMessage');
-  check(r?.first_user_item_id===(firstUser?.id??null)&&r.root_turn_id===turn&&rows.length===expected.length&&
+  // A transplanted user turn has no turn_attribution. Codex can project
+  // its root as NULL even though both envelopes identify the same root.
+  // Only accept our deterministic first item, never a rootless retry.
+  const start=f.start.payload;
+  const mergedRoot=r?.root_turn_id===null&&firstUser&&firstUser===expected[0]&&
+    start.turn_attribution===undefined&&start.turn_id===turn&&start.root_turn_id===turn&&
+    f.end.payload.root_turn_id===turn&&firstUser.id===idFor([turn,0]);
+  check(r?.first_user_item_id===(firstUser?.id??null)&&(r.root_turn_id===turn||mergedRoot)&&rows.length===expected.length&&
     rows.every((row,i)=>{
       const item=expected[i];
       return item.thread===src.id&&item.turn===turn&&item.id===row.item_id&&item.ordinal===row.rollout_ordinal&&
@@ -530,8 +573,8 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
           exceptions.push({turn:original,id:m.item.call_id,reason:'script'});
           if(!clock){scripts++;continue;}
         }
-        if(!clock&&frame.status==='failed'){
-          const reason=absentActivity(p,result,m.originalNamespace);
+        if(!clock){
+          const reason=absentActivity(m,p,result,frame,f,group);
           if(reason){
             exceptions.push({id:m.item.call_id,turn:original,reason});
             continue;
@@ -578,7 +621,7 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
   const output=context?rows.filter(r=>r.type==='event_msg').map((r,i)=>({...r,ordinal:dst.lastOrdinal+i+1})):rows;
   check(Number.isSafeInteger(output.at(-1).ordinal+1),'主对话新增序号超出范围。');
   const suffix=Buffer.from(output.map(row=>JSON.stringify(row)+'\n').join(''));
-  check(suffix.length<32*1024*1024,'原生数据超过安全容量。');
+  check(suffix.length<maxNativeBytes,`含卡片的原生数据共 ${(suffix.length/1048576).toFixed(2)} MiB，须小于 32 MiB。`);
   const native={turns,internal,...(terminal?{terminal}:{}),digest:sha(suffix),bytes:suffix.length};
   if(resumed)native.resumed=resumed;
   if(scripts)native.scripts=scripts;
@@ -589,7 +632,7 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
 
 export async function nativeReceipt(file,r){
   const n=r.native;
-  if(!n||n.bytes<=0||n.bytes>32*1024*1024||r.rolloutId!==file.rolloutId)return null;
+  if(!n||n.bytes<=0||n.bytes>maxNativeBytes||r.rolloutId!==file.rolloutId)return null;
   const handle=await open(file.path,'r');
   try{
     const b=Buffer.alloc(n.bytes);

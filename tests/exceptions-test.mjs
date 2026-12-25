@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {bundle,richTool} from '../backend/items.mjs';
 import {capture,nativeBatch} from '../backend/native.mjs';
 
-function plan({failed=true,patch=true,namespace,output,late=false,wrongTurn=false,wrongThread=false,wrongPid=false,missing=false,args='{}'}={}){
+function plan({failed=true,patch=true,namespace,output,late=false,wrongTurn=false,wrongThread=false,wrongPid=false,missing=false,args='{}',
+  input='fixture',started=false,after=false,interrupted=false}={}){
   const frames=new Map(),meta={history_mode:'paginated'},turn='turn',tail=[];
   let ordinal=0;
   function event(type,item,extra={}){
@@ -16,12 +17,14 @@ function plan({failed=true,patch=true,namespace,output,late=false,wrongTurn=fals
   event('item_completed',{type:'UserMessage',id:'a'});
   tail.push({role:'user',text:'fixture',turn});
   const call_id='call_1';
-  tool(patch?{call_id,namespace,type:'custom_tool_call',name:'apply_patch',input:'fixture'}:
+  tool(patch?{call_id,namespace,type:'custom_tool_call',name:'apply_patch',input}:
     {call_id,namespace,type:'function_call',name:'exec_command',arguments:args});
+  if(started)event('item_started',{id:call_id,type:'FileChange'});
+  if(after)event('task_complete');
   if(!missing)tool({call_id,type:patch?'custom_tool_call_output':'function_call_output',output:output??(patch?
     'apply_patch verification failed: no match':
     'Chunk ID: 12ab\nWall time: 10.012 seconds\nProcess running with session ID 123\nOutput:\nfixture')});
-  event('task_complete',null,{error:failed?{message:'failed'}:null});
+  if(!after)event(interrupted?'turn_aborted':'task_complete',null,{error:failed?{message:'failed'}:null});
   if(late)event('item_completed',{type:'CommandExecution',source:'unified_exec_startup',status:'completed',
     id:call_id,process_id:wrongPid?'222':'123',cwd:'file:///C:/test'},
     {turn_id:wrongTurn?'else':turn,thread_id:wrongThread?'wrong':'source'});
@@ -39,6 +42,36 @@ for(const options of [{failed:false},{namespace:'mcp__custom'},{output:'success'
   assert.throws(()=>plan(options),/原生|卡片|不完整/,JSON.stringify(options));
 }
 console.log('PASS: exact exceptions and 12 counterexamples');
+
+const mismatch={
+  failed:false,
+  input:'*** Begin Patch\n*** Update File: src/example.js\n@@\n first\n-old\n+new\n last\n*** End Patch\n',
+  output:'apply_patch verification failed: Failed to find expected lines in C:\\project\\src\\example.js:\nfirst\nold\nlast'
+};
+for(const options of [{},{namespace:'functions'},{interrupted:true},{output:mismatch.output.replaceAll('\n','\r\n')+'\r\n'}]){
+  const {native,exceptions,suffix}=plan({...mismatch,...options});
+  assert.equal(native.turns[0].status,options.interrupted?'interrupted':'completed');
+  assert.deepEqual(exceptions.map(e=>e.reason),['patch']);
+  const items=suffix.toString().trimEnd().split('\n').map(line=>JSON.parse(line).payload);
+  const calls=items.filter(p=>p.name==='apply_patch'),outputs=items.filter(p=>p.type==='custom_tool_call_output');
+  assert.equal(calls.length,1);
+  assert.equal(outputs.length,1);
+  assert.equal(calls[0].call_id,outputs[0].call_id);
+  assert.equal(calls[0].input,mismatch.input);
+  assert.equal(outputs[0].output,options.output??mismatch.output);
+  assert(!items.some(p=>p.item?.type==='FileChange'));
+}
+const invalidPatches=[
+  {input:'fixture'},{input:mismatch.input.replace('*** End Patch','')},
+  {input:mismatch.input.replace('Update File','Add File')},
+  {input:mismatch.input.replace('src/example','other/example')},
+  {namespace:'mcp__other'},{started:true},{after:true},{missing:true},
+  {output:mismatch.output.replace('old','new')},{output:mismatch.output.replace('first','wrong')},
+  {output:mismatch.output.split('\n')[0]},{output:'Success. Updated the following files:\nM src/example.js'},
+  {output:[{type:'input_text',text:mismatch.output}]},{output:'other text\n'+mismatch.output}
+];
+for(const change of invalidPatches)assert.throws(()=>plan({...mismatch,...change}),/原生|卡片|不完整/);
+console.log(`PASS: patch preflight failure kept without a fake file card; ${invalidPatches.length} invalid cases rejected`);
 
 const refusal=(word,why='blocked by policy')=>{
   const display='`"C:\\\\Test\\\\pwsh.exe" -NoProfile -Command '+word+'` rejected: '+why;

@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {readFile, readdir, realpath, rename, stat, unlink, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
@@ -7,7 +7,7 @@ import {createInterface} from 'node:readline';
 import {setTimeout as wait} from 'node:timers/promises';
 import * as zlib from 'node:zlib';
 import {attach, bundle, directUser, imageBlocks, richTool, signature, show, toolTypes} from './items.mjs';
-import {capture,nativeBatch,nativeReceipt,projected,verifyTimeline} from './native.mjs';
+import {capture,maxNativeBytes,nativeBatch,nativeReceipt,projected,verifyTimeline} from './native.mjs';
 import {applyScheduled,launchDirectory,schedule} from './offline.mjs';
 import {cancel,conflict,queued,summary} from './queue.mjs';
 import {fileHash} from './files.mjs';
@@ -18,6 +18,9 @@ const roots=['sessions','archived_sessions'];
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const check = (ok, reason) => { if (!ok) throw Error(reason); };
 const sig = s => `${s.size}:${s.mtimeMs}`;
+const appendLimit=3_500_000;
+const appendError=bytes=>bytes>=appendLimit?
+  `本次内容共 ${(bytes/1e6).toFixed(2)} MB，单次上下文追加须小于 ${appendLimit/1e6} MB。`:null;
 const unchanged = '会话有变化，未合回。请重新预览。';
 const uncertain = '上次追加尚未核实，已暂停重复写入。请稍后重新预览并核对主对话。';
 const normal = path => process.platform === 'win32' ? path.replace(/^\\\\\?\\([a-z]:\\)/i,'$1') : path;
@@ -442,6 +445,36 @@ export async function beforeLaunch(ctx) {
 }
 
 function service({dataDir, sessions, sessionQuery},home) {
+  // Bound each UI reply independently of the size of a single image or
+  // tool result. Only this short-lived snapshot crosses the bridge in parts.
+  const transfers=new Map();
+  function discard(id){
+    clearTimeout(transfers.get(id)?.timer);
+    transfers.delete(id);
+  }
+  function deliver(result){
+    const json=JSON.stringify(result.messages);
+    const bytes=Buffer.byteLength(json);
+    if(bytes<=1024*1024)return result;
+    check(bytes<=2*maxNativeBytes,'预览超过单次显示容量，未截断。');
+    while(transfers.size>=2)discard(transfers.keys().next().value);
+    const id=randomUUID();
+    const timer=setTimeout(()=>discard(id),60000).unref();
+    transfers.set(id,{json,offset:0,timer});
+    const {messages,...metadata}=result;
+    return {...metadata,transfer:{id,length:json.length,count:messages.length}};
+  }
+  function readChunk({id,offset}){
+    const entry=transfers.get(id);
+    check(entry&&entry.offset===offset,'预览已失效，请重新打开。');
+    const {json}=entry;
+    let end=Math.min(json.length,offset+512*1024);
+    // A boundary inside a surrogate pair is not valid across JSON transports.
+    if(/[\uD800-\uDBFF]/.test(json[end-1]))end--;
+    entry.offset=end;
+    if(end===json.length)discard(id);
+    return {offset,text:json.slice(offset,end)};
+  }
   const journal = key=>join(dataDir,`merge-${key}.json`);
   const pending = id=>join(dataDir,`pending-${id}.json`);
   const load = async file=>JSON.parse(await readFile(file,'utf8'));
@@ -520,6 +553,8 @@ function service({dataDir, sessions, sessionQuery},home) {
     // the verified boundary from both append modes.
     const tail=diff.messages.slice(restore?0:Math.max(from,src.boundary?1:0));
     const {items,media,tools,missing,unpaired}=bundle(tail,id,full);
+    const bytes=Buffer.byteLength(JSON.stringify(items));
+    check(bytes<maxNativeBytes,'待合回内容已达到单次原生写入上限 32 MiB，未写入或截断。');
     check(!consumed||restore||!items.length,unchanged);
     // An offline checkpoint is accepted only for the exact input and target
     // bytes that passed collision detection at preview and confirmation.
@@ -530,10 +565,8 @@ function service({dataDir, sessions, sessionQuery},home) {
     const key=hash([id,target,kind,src.versions,src.state,dst.versions,dst.state,from,fingerprint,full,digest]);
     const record={format:2,key,source:id,target,rolloutId:dst.rolloutId,anchor:dst.turn,offset:dst.size,from,to:diff.messages.length,
       count:items.length,digest,prefix:fingerprint,tools:full?tools:0,media:full?media:0};
-    const bytes=Buffer.byteLength(JSON.stringify(items));
-    check(bytes<3_500_000, `本次内容共 ${(bytes/1e6).toFixed(2)} MB，超过单次 3.5 MB 上限，未写入或截断。`);
     if(restore)record.from=0;
-    return {src,dst,kind,record,items,skipped:diff.skipped,media,tools,missing,unpaired,legacy,tail,
+    return {src,dst,kind,record,items,bytes,skipped:diff.skipped,media,tools,missing,unpaired,legacy,tail,
       prior:restore?null:diff.messages[from-1],context:restore?last:null,canRestore:candidate&&!restore,
       contextOnly:!restore&&previous.some(r=>!r.native)};
   }
@@ -610,8 +643,11 @@ function service({dataDir, sessions, sessionQuery},home) {
     check(uuid.test(target)&&uuid.test(source)&&!/[^a-f0-9]/.test(key) && key.length===64,'请先预览。');
     const release=reserve(source,target);
     try {
-      const {src,dst,record,items}=await plan(source,full!==false,true);
+      const {src,dst,record,items,bytes}=await plan(source,full!==false,true);
       check(record.target===target && record.key===key && items.length,unchanged);
+      // Only live appends cross the sessions RPC. Offline writes are bounded
+      // by the actual serialized timeline size in nativeBatch.
+      check(bytes<appendLimit,appendError(bytes));
       check(!src.state.extras.length||src.turn&&confirmedTurn===src.turn,'来源存在多个版本，请先核对并确认当前末轮。');
       record.time=Date.now();
       const lock=pending(target);
@@ -645,6 +681,7 @@ function service({dataDir, sessions, sessionQuery},home) {
     } finally { release(); }
   }
   const api={
+    readChunk,
     async nativeJobs(){
       const title=async id=>{
         if(id)try{return String(await sessionQuery.readTitle(id)||'').slice(0,180);}catch{}
@@ -713,7 +750,8 @@ function service({dataDir, sessions, sessionQuery},home) {
         native={key:r.key,turns:r.native.turns.length,internal:r.native.internal,terminal:r.native.terminal||0,contextOnly:p.contextOnly,
           targetBytes:p.dst.size,targetSegments:p.dst.chain.length,superseded:p.dst.superseded||0,
           resumed:r.native.resumed||0,scripts:r.native.scripts||0,blocked:r.native.blocked||0,
-          late:exceptions.filter(e=>e.reason==='late').length,absent:exceptions.filter(e=>['process','patch'].includes(e.reason)).length,
+          late:exceptions.filter(e=>e.reason==='late').length,absent:exceptions.filter(e=>e.reason==='process').length,
+          patchFailures:exceptions.filter(e=>e.reason==='patch').length,
           restore:!!p.context,failed:r.native.turns.filter(t=>t.status==='failed').length};
       }catch(e){nativeError=e.message;}
       if(!items.length&&p.contextOnly&&!p.canRestore&&!(src.boundary&&record.to===1))nativeError='之前已追加到上下文的内容不会重复写入。仅支持补全单批完整追加的链接续聊。';
@@ -721,10 +759,11 @@ function service({dataDir, sessions, sessionQuery},home) {
       const [a,b]=await Promise.all([title(source),title(record.target)]);
       const revision={ordinals:src.state.ordinals,other:src.state.extras.length,turn:src.turn,
         interrupted:src.lastStatus==='turn_aborted',lastUser:src.lastUser?.slice(0,120)};
-      return {source,target:record.target,kind,segments:src.versions.length,key:record.key,sourceTitle:a,targetTitle:b,messages:show(items),
+      return deliver({source,target:record.target,kind,segments:src.versions.length,key:record.key,sourceTitle:a,targetTitle:b,messages:show(items),
         skipped,merged:record.from-(src.boundary&&record.from?1:0),sideBoundary:!!src.boundary,
         media,tools,full:full!==false,revision,missing,unpaired,legacy,native,nativeError,canRestore:p.canRestore,
-        blocked:conflict(queued(dataDir),source,record.target)};
+        appendError:p.context?null:appendError(p.bytes),
+        blocked:conflict(queued(dataDir),source,record.target)});
     },
     commit,
     scheduleNative,
@@ -734,8 +773,8 @@ function service({dataDir, sessions, sessionQuery},home) {
       const r=await load(journal(key));
       const messages=await readBatch(await locate(home,r.target),r);
       check(messages,'原主对话内容已变化，无法核对这次合回。');
-      return {messages,...info(r),...(r.native?{verified:await projected(home,r),
-        backup:join(dataDir,'native-backups',r.key+'.bak')}: {})};
+      return deliver({messages,...info(r),...(r.native?{verified:await projected(home,r),
+        backup:join(dataDir,'native-backups',r.key+'.bak')}: {})});
     },
   };
   return {prepare,api};
