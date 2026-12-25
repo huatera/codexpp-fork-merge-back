@@ -18,7 +18,7 @@
 
 适用于 Windows 上的 Codex++ 桌面环境。需要支持拓展后台、会话读写和启动前脚本的 Codex++，以及提供 `node:sqlite` 的 Node.js。原生模式还依赖 Windows PowerShell 和新版分页历史。
 
-1. 解压 `fork-merge-back-1.8.3.zip`，得到 `fork-merge-back` 文件夹。已发布的版本也可从 [Releases](https://github.com/huatera/codexpp-fork-merge-back/releases) 获取。
+1. 解压 `fork-merge-back-1.8.4.zip`，得到 `fork-merge-back` 文件夹。已发布的版本也可从 [Releases](https://github.com/huatera/codexpp-fork-merge-back/releases) 获取。
 2. 将该文件夹放入 Codex++ 的 `user_scripts` 目录。默认位置是 `%APPDATA%\Codex++\user_scripts\fork-merge-back\`，`codexpp.json` 应直接位于此目录下。
 3. 在 Codex++ 管理器的「本地拓展」中启用「分支合回」并热重载。已安装同名拓展时，先核对版本和未完成任务，避免重复安装。
 

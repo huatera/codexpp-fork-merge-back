@@ -115,6 +115,10 @@ const refusal=(word,why='blocked by policy')=>{
   const display='`"C:\\\\Test\\\\pwsh.exe" -NoProfile -Command '+word+'` rejected: '+why;
   return 'exec_command failed: CreateProcess { message: '+JSON.stringify('Rejected('+JSON.stringify(display)+')')+' }';
 };
+const clippedRefusal=word=>{
+  const full=refusal(word);
+  return full.slice(0,450)+`…${full.length-900} chars truncated…`+full.slice(-450);
+};
 const blocked={patch:false,failed:false,output:refusal("'Write-Output test'"),args:JSON.stringify({cmd:'Write-Output test'})};
 for(const failed of [false,true]){
   const {native,exceptions,suffix}=plan({...blocked,failed});
@@ -139,3 +143,9 @@ const unsafe=[
 ];
 for(const change of unsafe)assert.throws(()=>plan({...blocked,...change}),/原生|卡片|不完整/);
 console.log(`PASS: completed and failed turns retain refusals; ${unsafe.length} invalid or ambiguous cases rejected`);
+
+const longCommand='Write-Output '+ 'x'.repeat(1200);
+const clipped=plan({patch:false,failed:false,args:JSON.stringify({cmd:longCommand}),output:clippedRefusal(`'${longCommand}'`)});
+assert.equal(clipped.native.blocked,1);
+assert.deepEqual(clipped.exceptions.map(e=>e.reason),['blocked']);
+console.log('PASS: clipped blocked-by-policy diagnostic remains a non-card refusal');

@@ -35,6 +35,10 @@ export function capture(frames,turn,row) {
     (f.startedPatches??=new Set()).add(p.item.id);
     return;
   }
+  if(p.type==='item_started'&&p.item?.type==='CommandExecution'){
+    (f.startedCommands??=new Set()).add(p.item.id);
+    return;
+  }
   if(p.type!=='item_completed'||!p.item)return;
   const late=f.end&&p.turn_id===turn&&p.item.type==='CommandExecution'&&
     p.item.source==='unified_exec_startup'&&p.item.status==='completed'&&row.ordinal>f.end.ordinal;
@@ -65,7 +69,7 @@ function recoverMcp(card,result){
   return {...card,result:{content,isError:card.result?.isError===true}};
 }
 
-function visibleTool(card,id,p,result){
+function visibleTool(card,id,p,result,ordinal){
   if(p.type==='image_generation_call'){
     return {type:'ImageGeneration',id,status:p.status,result:p.result.replace(/^data:image\/[\w.+-]+;base64,/i,''),
       ...(p.revised_prompt?{revised_prompt:p.revised_prompt}:{})};
@@ -73,7 +77,7 @@ function visibleTool(card,id,p,result){
   if(!card){
     // Internal discovery has no native activity card in the original thread.
     if(p.type==='tool_search_call')return null;
-    throw Error(`缺少 ${p.name||p.type} 对应的原生工具卡片。`);
+    throw Error(`缺少 ${p.name||p.type} 对应的原生工具卡片。（来源序号 ${ordinal}）`);
   }
   const item={...card,id};
   if(item.type==='McpToolCall'){
@@ -102,6 +106,41 @@ function runningSession(result){
   return /^(?:Chunk ID: [a-f0-9]+\r?\n)?Wall time: [\d.]+ seconds\r?\nProcess running with session ID (\d+)\r?\n(?:Original token count: \d+\r?\n)?Output:\r?\n/.exec(result.output)?.[1];
 }
 
+// Reproduce the display formatter's alternating quoted spans as data only.
+function displayWord(cmd){
+  if(/^[a-zA-Z0-9_./:+-]+$/.test(cmd))return cmd;
+  let word='',start=0;
+  while(start<cmd.length){
+    let single=true,double=cmd[start]!=='^',end=start;
+    while(end<cmd.length){
+      const c=cmd[end];
+      if(c==='^'&&end!==start)break;
+      if(c==="'"||c==='\\')single=false;
+      if('!$`'.includes(c))double=false;
+      if(!single&&!double)break;
+      end++;
+    }
+    const part=cmd.slice(start,end);
+    word+=/['\\]/.test(part)?JSON.stringify(part).replaceAll('\\n','\n').replaceAll('\\r','\r').replaceAll('\\t','\t'):"'"+part+"'";
+    start=end;
+  }
+  return word;
+}
+
+const shellStart=/^`(?:"(?:[^"\r\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?"|(?:pwsh|powershell)(?:\.exe)?) (?:-NoProfile )?-Command /i;
+// Codex clips the outer diagnostic, possibly halfway through an escape.
+// Decode only the intact shell prefix and compare both ends and the gap.
+function clippedRefusal(cmd,output,prefix){
+  const sep=' -Command ',end=output.indexOf(sep)+sep.length;
+  if(end<=prefix.length||end>=450||cmd.length>65536)return false;
+  const reason=JSON.parse(output.slice(prefix.length,end)+'"');
+  const head=JSON.parse(reason.slice('Rejected('.length)+'"');
+  if(shellStart.exec(head)?.[0]!==head)return false;
+  const text=head+displayWord(cmd)+'` rejected: blocked by policy';
+  const full=Array.from(prefix+JSON.stringify('Rejected('+JSON.stringify(text)+')')+' }');
+  return full.length>900&&output===full.slice(0,450).join('')+`…${full.length-900} chars truncated…`+full.slice(-450).join('');
+}
+
 // A pre-spawn refusal is a tool result, not a CommandExecution. The two
 // quoted strings in the diagnostic wrap a display-only shell invocation.
 // Compare its final argument literally; never evaluate the command.
@@ -112,15 +151,16 @@ function blockedCommand(p,result){
   try{
     const {cmd}=JSON.parse(p.arguments);
     if(typeof cmd!=='string'||!cmd.trim())return false;
+    if(/…[1-9]\d* chars truncated…/.test(output)&&clippedRefusal(cmd,output,prefix))return true;
     const reason=JSON.parse(output.slice(prefix.length,-2));
     if(!reason.startsWith('Rejected(')||!reason.endsWith(')'))return false;
     const text=JSON.parse(reason.slice('Rejected('.length,-1));
     if(typeof text!=='string')return false;
-    const match=/^`(?:"(?:[^"\r\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?"|(?:pwsh|powershell)(?:\.exe)?) (?:-NoProfile )?-Command ([\s\S]+)` rejected: blocked by policy$/i.exec(text);
-    if(!match)return false;
+    const match=shellStart.exec(text),suffix='` rejected: blocked by policy';
+    if(!match||!text.endsWith(suffix))return false;
     // The formatter switches quoting styles inside a single argument when
     // it encounters apostrophes or dollar signs, including in multiline text.
-    const word=match[1],parts=/'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|([a-zA-Z0-9_./:=+,-]+)/gy;
+    const word=text.slice(match[0].length,-suffix.length),parts=/'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|([a-zA-Z0-9_./:=+,-]+)/gy;
     let decoded='';
     while(parts.lastIndex<word.length){
       const part=parts.exec(word);
@@ -668,8 +708,13 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
           (!m.originalNamespace||m.originalNamespace==='functions')&&typeof result?.output==='string'&&
           result.output.startsWith(invalidHunk))throw Error('补丁格式校验失败与原生工具卡片冲突，未写入。');
         if(blockedCommand(p,result)){
-          check(!clock,'被策略拒绝的命令存在执行卡片，未写入。');
-          exceptions.push({id:m.item.call_id,turn:original,reason:'blocked'});
+          const [out]=group.find(([,item])=>item===result)??[];
+          check(out&&out.item.call_id===m.item.call_id&&f.start.ordinal<m.ordinal&&m.ordinal<out.ordinal&&out.ordinal<f.end.ordinal,
+            '被策略拒绝的命令与原生回合边界不一致，未写入。');
+          for(const id of new Set([m.item.call_id,m.originalId].filter(Boolean))){
+            check(!clock&&!f.startedCommands?.has(id),'被策略拒绝的命令存在执行卡片，未写入。');
+            exceptions.push({id,turn:original,reason:'blocked'});
+          }
           blocked++;
           continue;
         }
@@ -686,7 +731,7 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
             continue;
           }
         }
-        const card=visibleTool(clock?.payload.item,p.call_id||id,p,result);
+        const card=visibleTool(clock?.payload.item,p.call_id||id,p,result,m.ordinal);
         if(clock&&clock.ordinal>f.end.ordinal){
           check((original===src.turn||resume)&&clock.payload.thread_id===src.id&&builtin(p,'exec_command')&&
             card.type==='CommandExecution'&&!!runningSession(result)&&runningSession(result)===String(card.process_id),
