@@ -630,7 +630,11 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
     for(const [index,[m,p]] of group.entries()){
       check(p,'来源工具记录格式无效。');
       const uid=idFor([tid,index]);
-      let clock=p.type==='message'?f.times[textIndex++]:f.cards.get(m.item.call_id||m.originalId);
+      // Most rollouts use the tool call_id for the native card id, but some
+      // Responses records keep a distinct response-item id on the card.
+      // Accept either identity only when the frame captured that exact card.
+      let clock=p.type==='message'?f.times[textIndex++]:
+        f.cards.get(m.item.call_id)??f.cards.get(m.originalId);
       const user=p.role==='user';
       const id=p.id||(user?uid:p.role==='assistant'?`msg_${uid}`:`item_${uid}`);
       const response=()=>push('response_item',{...p,id,internal_chat_message_metadata_passthrough:{turn_id:tid}},
