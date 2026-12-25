@@ -27,14 +27,28 @@ const normal = path => process.platform === 'win32' ? path.replace(/^\\\\\?\\([a
 
 async function lookup(home, id) {
   check(uuid.test(id), '请输入本地会话的链接或 ID。');
-  const {DatabaseSync} = await import('node:sqlite');
-  const db = new DatabaseSync(join(home,'state_5.sqlite'), {readOnly:true});
-  let row;
-  try {
-    row = db.prepare('SELECT rollout_path, archived FROM threads WHERE id = ?').get(id);
-  } finally { db.close(); }
+  const [row]=await catalog(home,id);
   check(row, `本机索引中找不到会话 ${id}。无法确定当前版本，请在 Codex 打开该会话后重新预览。`);
   return row;
+}
+
+// The picker searches titles and IDs only. Opening histories is deferred
+// until the user selects a pair, including for threads beyond the first 200.
+async function catalog(home,source){
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(join(home,'state_5.sqlite'),{readOnly:true});
+  try{
+    const cols=new Set(db.prepare('PRAGMA table_info(threads)').all().map(c=>c.name));
+    const title=cols.has('title')?'title':"''";
+    const name=cols.has('name')?`COALESCE(NULLIF(name,''),${title})`:title;
+    const updated=cols.has('updated_at')?'updated_at':'0';
+    const scope=cols.has('thread_source')?'thread_source':'NULL';
+    const select=`SELECT id,rollout_path,archived,${name} AS label,${updated} AS t,${scope} AS scope FROM threads`;
+    if(!source)return db.prepare(`${select} WHERE ${scope} IS NULL OR ${scope}='user' ORDER BY t DESC,id`).all();
+    const rows=db.prepare(`${select} WHERE id=?`).all(source);
+    check(rows[0]?.scope==null||rows[0].scope==='user','只支持普通用户会话，不能使用子代理或系统会话。');
+    return rows;
+  }finally{db.close();}
 }
 
 // The first UUID owns the thread. The optional second UUID identifies a
@@ -118,12 +132,13 @@ function linkedIds(text) {
   }
   return [...ids];
 }
-function connection(src) {
+function connection(src,optional=false) {
   const fork=parentOf(src.meta);
   if(fork)return {kind:'fork',target:fork};
   check(!src.meta.history_base && !src.meta.forked_from_id && !src.meta.source?.subagent,
     '无法核实会话来源，未写入。');
   const ids=linkedIds(src.firstUser);
+  if(optional&&(ids.length!==1||ids[0]===src.id))return {kind:'custom',target:null};
   check(ids.length,'请选择首条消息带有原对话链接的新会话，或选择 Fork 分支。');
   check(ids.length===1,'首条消息引用了多个对话，无法确定目标，未写入。');
   check(ids[0]!==src.id,'不能把会话合回自身。');
@@ -261,7 +276,7 @@ function userContent({type,payload:p}) {
     return {text:parts(p.item.content),content:p.item.content||[]};
 }
 
-async function discover(home,file,files) {
+async function discover(home,file,files,optional=false) {
   const chain=await segments(home,file,files);
   const meta=chain[0].meta;
   let firstUser;
@@ -269,7 +284,7 @@ async function discover(home,file,files) {
     const user=userContent(row);
     if(user){firstUser=user.text;return false;}
   });
-  const link=connection({...file,meta,firstUser});
+  const link=connection({...file,meta,firstUser},optional);
   return {...link,meta,chain};
 }
 
@@ -379,7 +394,7 @@ async function readThread(home,file,source,files,chain) {
 }
 
 function difference(src,dst,kind) {
-  if(kind==='link')return {messages:src.messages,skipped:0};
+  if(kind!=='fork')return {messages:src.messages,skipped:0};
   const base=src.meta.history_base;
   const shared = id => !base && dst.turns.has(id);
   if (!base && src.turns.size && ![...src.turns].some(shared)) {
@@ -393,6 +408,21 @@ function difference(src,dst,kind) {
   check(src.messages.every(m=>m.turn || base), '有消息缺少回合信息，未写入。');
   const messages=src.messages.filter(m=>!shared(m.turn));
   return {messages, skipped:src.messages.length-messages.length};
+}
+
+// Walk receipts backwards in time: A -> B only contributes to B -> C
+// if it happened first. The direct pair is checked separately by cursor().
+function checkOverlap(records,source,target){
+  const left=new Set([source]),right=new Set([target]);
+  for(let i=records.length-1;i>=0;i--){
+    const r=records[i];
+    if(r.source===source&&r.target===target)continue;
+    if(left.has(r.target))left.add(r.source);
+    if(right.has(r.target))right.add(r.source);
+  }
+  check(!left.has(target),'来源已合入过此主对话，反向合并会重复内容。请选择其他主对话。');
+  check(!right.has(source),'主对话已通过其他会话合入过此来源，无法排除重复。');
+  check(![...left].some(id=>right.has(id)),'两个会话合入过相同的来源，无法排除重复。请选择其他主对话。');
 }
 
 // Re-read the actual appended items; an RPC acknowledgement alone is not proof.
@@ -519,23 +549,45 @@ function service({dataDir, sessions, sessionQuery},home) {
         'App 与本机索引指向不同版本，无法核对当前历史。请重新打开会话。');
     }
   }
-  async function plan(id,full=true,committing=false,restore=false,checkpoint) {
+  async function plan(id,{full=true,committing=false,restore=false,checkpoint,target:selection,allowChoice=false}={}) {
+    check(typeof id==='string'&&uuid.test(id),'请输入本地会话的链接或 ID。');
     let inventory;
     const files=()=>inventory??=rolloutFiles(home);
+    if(selection!=null){
+      check(typeof selection==='string'&&uuid.test(selection),'请输入有效的主对话链接或 ID。');
+      selection=selection.toLowerCase();
+      check(selection!==id.toLowerCase(),'来源与主对话不能是同一会话。');
+    }
     const sourceFile=await locate(home,id);
-    const {target,kind,chain}=await discover(home,sourceFile,files);
+    const {target:original,kind:relation,chain}=await discover(home,sourceFile,files,!!selection||allowChoice);
+    const target=selection??original;
+    if(!target){
+      check(allowChoice&&!committing,'请先选择主对话。');
+      return {needsTarget:true,source:id,sourceTitle:String(await sessionQuery.readTitle(id)||'未命名会话').slice(0,180)};
+    }
+    const custom=target!==original,kind=custom?'custom':relation;
     const src=await readThread(home,sourceFile,true,files,chain);
     check(committing || !busy.has(target),'该主对话正在合回中。');
     const file=await locate(home,target);
-    check(!file.archived, '原主对话已归档，请先将它取消归档。');
-    check(!file.compressed, '原主对话处于压缩状态，请先打开主对话再试。');
-    if(kind==='fork')await verifyBase(home,src,file,files);
+    check(!file.archived, '主对话已归档，请先将它取消归档。');
+    check(!file.compressed, '主对话处于压缩状态，请先打开主对话再试。');
+    // A different destination must not turn inherited Fork history into
+    // "new" messages. Resolve the split against the real parent as before.
+    let parent;
+    if(relation==='fork'){
+      const base=custom?await locate(home,original):file;
+      await verifyBase(home,src,base,files);
+      if(custom&&!src.meta.history_base)parent=await readThread(home,base,false,files);
+    }
     await recover(file);
-    const previous=(await records()).filter(r=>r.source===id && r.target===target).sort((a,b)=>a.to-b.to);
+    const saved=await records();
+    if(custom||saved.some(r=>r.confirmedTarget&&r.target===id))checkOverlap(saved,id,target);
+    const previous=saved.filter(r=>r.source===id && r.target===target).sort((a,b)=>a.to-b.to);
     // For a fully consumed link the receipt identifies the exact range. No
     // need to deserialize every older turn (potentially gigabytes) to report 0.
     const last=previous.at(-1);
-    const consumed=kind==='link'&&last?.format===2&&last.to===src.messages.length;
+    const whole=relation!=='fork';
+    const consumed=whole&&last?.format===2&&last.to===src.messages.length;
     let dst;
     const boundaryOnly=src.boundary&&src.messages.length===1&&!src.turns.size;
     if(consumed||checkpoint||boundaryOnly){
@@ -545,17 +597,22 @@ function service({dataDir, sessions, sessionQuery},home) {
       dst={...file,meta:leaf.meta,state,chain,size:leaf.before.size,turn:last?.anchor,
         versions:chain.map(s=>[s.file.path,sig(s.before)]),turns:new Set()};
       if(checkpoint){
-        check(!restore&&(chain.length>1||kind==='link'&&!previous.length&&dst.size>128*1024*1024&&
+        check(!restore&&(chain.length>1||whole&&!previous.length&&dst.size>128*1024*1024&&
           file.rolloutId===target&&!leaf.meta.history_base),unchanged);
         dst.checkpoint=checkpoint;
         await verifyTimeline(home,src,dst);
       }
     }else dst=await readThread(home,file,false,files);
     await verifyActive(src,dst);
-    const diff=difference(src,dst,kind);
+    const diff=difference(src,parent??dst,relation);
+    if(custom){
+      check(![...src.chain,...dst.chain].some(s=>s.meta.source?.subagent),'不能自定义合并子代理的会话。');
+      check(parentOf(dst.chain[0].meta)!==id&&!diff.messages.some(m=>m.turn&&dst.turns.has(m.turn)),
+        '主对话已包含来源回合，无法排除重复。请选择其他主对话。');
+    }
     const {from,legacy}=await cursor(previous,diff.messages,dst);
     const candidate=consumed&&previous.length===1&&!last.native&&last.from===0&&last.count===from&&from>0;
-    if(restore)check(candidate&&full,'只能补全已完整追加且没有新增内容的单批链接续聊。');
+    if(restore)check(candidate&&full,'只能补全已完整追加且没有新增内容的单批非 Fork 会话。');
     // Keep the pre-1.6.1 receipt cursor and tool IDs stable, excluding only
     // the verified boundary from both append modes.
     const tail=diff.messages.slice(restore?0:Math.max(from,src.boundary?1:0));
@@ -572,8 +629,9 @@ function service({dataDir, sessions, sessionQuery},home) {
     const key=hash([id,target,kind,src.versions,src.state,dst.versions,dst.state,from,fingerprint,full,digest]);
     const record={format:2,key,source:id,target,rolloutId:dst.rolloutId,anchor:dst.turn,offset:dst.size,from,to:diff.messages.length,
       count:items.length,digest,prefix:fingerprint,tools:full?tools:0,media:full?media:0};
+    if(custom)record.confirmedTarget=target;
     if(restore)record.from=0;
-    return {src,dst,kind,record,items,bytes,skipped:diff.skipped,media,tools,missing,unpaired,legacy,tail,
+    return {src,dst,kind,original,relation,record,items,bytes,skipped:diff.skipped,media,tools,missing,unpaired,legacy,tail,
       prior:restore?null:diff.messages[from-1],context:restore?last:null,canRestore:candidate&&!restore,
       contextOnly:!restore&&previous.some(r=>!r.native)};
   }
@@ -605,7 +663,7 @@ function service({dataDir, sessions, sessionQuery},home) {
     for(const {file,before} of dst.chain.slice(0,-1)){
       sourceHashes.push({path:file.path,digest:await fileHash(file.path,before.size)});
     }
-    const largeLink=p.kind==='link'&&!context&&!p.record.from&&dst.size>128*1024*1024;
+    const largeLink=p.relation!=='fork'&&!context&&!p.record.from&&dst.size>128*1024*1024;
     const checkpoint=largeLink||(!context&&dst.chain.length>1)?dst.projection:undefined;
     const key=hash(['offline-v1',p.record.key,before,sourceHashes,native,...(checkpoint?[checkpoint]:[])]);
     const record={...p.record,key,before,native,checkpoint};
@@ -616,9 +674,10 @@ function service({dataDir, sessions, sessionQuery},home) {
       await recheck(src,dst);
     }};
   }
-  async function prepare({source,target,key,confirmedTurn,restore},scheduledDigest,checkpoint){
+  async function prepare({source,target,key,confirmedTurn,confirmedTarget,restore},scheduledDigest,checkpoint){
     check(uuid.test(source)&&uuid.test(target)&&/^[a-f0-9]{64}$/.test(key),'请先预览。');
-    const p=await plan(source,true,true,restore===true,checkpoint);
+    check(confirmedTarget==null||confirmedTarget===target,unchanged);
+    const p=await plan(source,{committing:true,restore:restore===true,checkpoint,target:confirmedTarget});
     check(p.record.target===target&&p.items.length,unchanged);
     check(!p.src.state.extras.length||p.src.turn&&confirmedTurn===p.src.turn,'请核对来源的当前末轮。');
     const native=await makeNative(p,scheduledDigest);
@@ -646,11 +705,12 @@ function service({dataDir, sessions, sessionQuery},home) {
       return await schedule(dataDir,home,native.record,request.confirmedTurn);
     }finally{release();}
   }
-  async function commit({source,target,key,full=true,confirmedTurn}) {
+  async function commit({source,target,key,full=true,confirmedTurn,confirmedTarget}) {
     check(uuid.test(target)&&uuid.test(source)&&!/[^a-f0-9]/.test(key) && key.length===64,'请先预览。');
+    check(confirmedTarget==null||confirmedTarget===target,unchanged);
     const release=reserve(source,target);
     try {
-      const {src,dst,record,items,bytes}=await plan(source,full!==false,true);
+      const {src,dst,record,items,bytes}=await plan(source,{full:full!==false,committing:true,target:confirmedTarget});
       check(record.target===target && record.key===key && items.length,unchanged);
       // Only live appends cross the sessions RPC. Offline writes are bounded
       // by the actual serialized timeline size in nativeBatch.
@@ -689,6 +749,14 @@ function service({dataDir, sessions, sessionQuery},home) {
   }
   const api={
     readChunk,
+    async listLocal({query='',exclude,offset=0}={}){
+      check(typeof query==='string'&&Number.isSafeInteger(offset)&&offset>=0,'搜索条件无效。');
+      const term=query.trim().toLowerCase();
+      const rows=(await catalog(home)).filter(r=>!r.archived&&r.id!==exclude&&uuid.test(r.id)&&
+        (r.id.toLowerCase().includes(term)||String(r.label||'').toLowerCase().includes(term)));
+      const items=rows.slice(offset,offset+40).map(r=>({id:r.id,title:(r.label||'未命名会话').slice(0,180),updatedAt:r.t}));
+      return {items,total:rows.length};
+    },
     async nativeJobs(){
       const title=async id=>{
         if(id)try{return String(await sessionQuery.readTitle(id)||'').slice(0,180);}catch{}
@@ -700,18 +768,7 @@ function service({dataDir, sessions, sessionQuery},home) {
     },
     async branches({source}={}) {
       if(source)check(uuid.test(source),'会话 ID 无效。');
-      const {DatabaseSync}=await import('node:sqlite');
-      const db=new DatabaseSync(join(home,'state_5.sqlite'),{readOnly:true});
-      let rows;
-      try {
-        const cols=new Set(db.prepare('PRAGMA table_info(threads)').all().map(c=>c.name));
-        const title=cols.has('title')?'title':"''";
-        const name=cols.has('name')?`COALESCE(NULLIF(name,''),${title})`:title;
-        const updated=cols.has('updated_at')?'updated_at':'0';
-        const users=cols.has('thread_source')?"WHERE (thread_source IS NULL OR thread_source='user')":'';
-        const select=`SELECT id,rollout_path,archived,${name} AS label,${updated} AS t FROM threads`;
-        rows=source?db.prepare(`${select} WHERE id=?`).all(source):db.prepare(`${select} ${users} ORDER BY t DESC`).all();
-      } finally { db.close(); }
+      const rows=await catalog(home,source);
       const byId=new Map(rows.map(row=>[row.id,row]));
       const items=[];
       let unavailable=0,inventory;
@@ -748,8 +805,9 @@ function service({dataDir, sessions, sessionQuery},home) {
         return {...info(r),verified};
       }));
     },
-    async preview({source,full=true,restore=false}) {
-      const p=await plan(source,full!==false,false,restore===true);
+    async preview({source,target,full=true,restore=false,allowChoice=false}) {
+      const p=await plan(source,{full:full!==false,restore:restore===true,target,allowChoice:allowChoice===true});
+      if(p.needsTarget)return p;
       const {record,kind,items,skipped,media,tools,missing,unpaired,legacy,src}=p;
       let native,nativeError;
       if(full!==false&&items.length)try{
@@ -761,12 +819,12 @@ function service({dataDir, sessions, sessionQuery},home) {
           patchFailures:exceptions.filter(e=>e.reason==='patch').length,
           restore:!!p.context,failed:r.native.turns.filter(t=>t.status==='failed').length};
       }catch(e){nativeError=e.message;}
-      if(!items.length&&p.contextOnly&&!p.canRestore&&!(src.boundary&&record.to===1))nativeError='之前已追加到上下文的内容不会重复写入。仅支持补全单批完整追加的链接续聊。';
+      if(!items.length&&p.contextOnly&&!p.canRestore&&!(src.boundary&&record.to===1))nativeError='之前已追加到上下文的内容不会重复写入。仅支持补全单批完整追加的非 Fork 会话。';
       const title=async id=>String((await sessionQuery.readTitle(id))||'未命名会话').slice(0,180);
       const [a,b]=await Promise.all([title(source),title(record.target)]);
       const revision={ordinals:src.state.ordinals,other:src.state.extras.length,turn:src.turn,
         interrupted:src.lastStatus==='turn_aborted',lastUser:src.lastUser?.slice(0,120)};
-      return deliver({source,target:record.target,kind,segments:src.versions.length,key:record.key,sourceTitle:a,targetTitle:b,messages:show(items),
+      return deliver({source,target:record.target,kind,original:p.original,relation:p.relation,segments:src.versions.length,key:record.key,sourceTitle:a,targetTitle:b,messages:show(items),
         skipped,merged:record.from-(src.boundary&&record.from?1:0),sideBoundary:!!src.boundary,
         media,tools,full:full!==false,revision,missing,unpaired,legacy,native,nativeError,canRestore:p.canRestore,
         appendError:p.context?null:appendError(p.bytes),

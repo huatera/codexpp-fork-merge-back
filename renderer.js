@@ -5,7 +5,7 @@ codexPlus.extension({
     const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
     const parseId=value=>{
       const v=String(value||'').trim().replace(/^local:/i,'');
-      const matches=[...v.matchAll(/codex:\/\/threads\/([a-f0-9-]{36})(?![a-f0-9-])/ig)];
+      const matches=[...v.matchAll(/codex:\/\/threads\/([a-f0-9-]*)/ig)];
       return uuid.test(v) ? v.toLowerCase() : matches.length===1 && uuid.test(matches[0][1]) ? matches[0][1].toLowerCase() : '';
     };
     const rowId=row=>row?.getAttribute('data-app-action-sidebar-thread-host-id')==='local'
@@ -116,6 +116,10 @@ codexPlus.extension({
       .fm-id{font-variant-numeric:tabular-nums;user-select:text;font-size:11px}
       .fm-dialog .fm-session{display:grid;grid-template-columns:67px minmax(0,1fr) auto;gap:10px;align-items:center;padding:6px 0}
       .fm-session a{display:inline-flex;align-items:center;color:var(--fm-muted);padding:5px;border-radius:5px}
+      .fm-session .fm-actions{display:flex;align-items:center;gap:3px}
+      .fm-dialog .fm-change{font-size:12px;padding:4px 8px;white-space:nowrap}
+      .fm-dialog .fm-picker{max-height:min(380px,45dvh)}
+      .fm-dialog .fm-restore{margin-top:7px;font-size:12px}
       .fm-session .fm-name{font-weight:550;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
       .fm-label{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--fm-muted);white-space:nowrap}
       .fm-summary{border-top:1px solid var(--fm-line);margin-top:12px;padding:14px 0 9px;font-size:13px;font-weight:600}
@@ -238,7 +242,7 @@ codexPlus.extension({
       wrap.append(box,node('span','',label));
       return wrap;
     }
-    function session(label,id,title,glyph) {
+    function session(label,id,title,glyph,change) {
       const el=node('div','fm-session');
       const type=node('div','fm-label',label);
       type.prepend(icon(glyph));
@@ -252,16 +256,21 @@ codexPlus.extension({
       link.setAttribute('aria-label',link.title);
       link.append(icon('link'));
       link.onclick=()=>close();
-      el.append(type,info,link);
+      const actions=node('div','fm-actions');
+      if(change)actions.append(button('更换',change,'fm-outline fm-change'));
+      actions.append(link);
+      el.append(type,info,actions);
       return el;
     }
     const failure=(e)=>String(e?.message||e||'请求失败').replace(/^Error:\s*/,'')
       .split(/\s+at\s+(?:async\s+)?(?:[\w.$<>]+\s+\(|file:\/\/)/,1)[0].trim().slice(0,240);
-    function errorScreen(err,retry,plan) {
+    function errorScreen(err,retry,plan,pick) {
       const {body,foot}=frame('暂时无法合回',choose,false,true);
       body.append(node('div','fm-problem',failure(err)));
       if(plan)body.append(session('主对话',plan.target,plan.targetTitle,'merge'));
-      foot.append(button('关闭',close),button('重新预览',retry,'fm-outline'));
+      foot.append(button('关闭',close));
+      if(pick)foot.append(button('选择主对话',pick,'fm-outline'));
+      foot.append(button('重新预览',retry,'fm-outline'));
     }
     function recordRow(title,subtitle,action,glyph='branch') {
       const row=button('',action,'fm-row',glyph);
@@ -328,6 +337,86 @@ codexPlus.extension({
         jobs.forEach((job,i)=>body.append(jobRow(job,i+1)));
       }catch(e){if(live())status.replaceWith(node('div','fm-problem',failure(e)));}
     }
+    function sourceTabs(custom){
+      const modes=node('div','fm-modes');
+      modes.setAttribute('role','group');
+      modes.setAttribute('aria-label','选择来源');
+      for(const [value,label] of [[false,'关联会话'],[true,'自由合并']]){
+        const tab=button(label,()=>{if(custom!==value)value?picker():choose();});
+        tab.setAttribute('aria-pressed',String(custom===value));
+        modes.append(tab);
+      }
+      return modes;
+    }
+    function picker(source=null,back=null){
+      if(working||disposed)return;
+      const dest=!!source;
+      const {body,live}=frame(dest?'选择主对话':'选择来源会话',back,!dest,!dest);
+      if(dest){
+        body.append(session('来源',source.id,source.title||short(source.id),'branch',()=>picker()));
+        if(source.original)body.append(button('恢复原主对话 · '+short(source.original),
+          ()=>preview(source.id,{target:source.original}),'fm-outline fm-restore','merge'));
+      }else body.append(sourceTabs(true));
+      const line=node('div','fm-line'),input=node('input','fm-search');
+      input.placeholder=`搜索${dest?'主对话':'来源'}标题、ID 或粘贴会话链接`;
+      input.setAttribute('aria-label',input.placeholder);
+      input.autocomplete='off';
+      const heading=node('div','fm-summary'),list=node('div','fm-list fm-picker');
+      const active=current();
+      let generation=0,stop;
+      function select(s){
+        if(!live()||!s.id||s.id===source?.id)return;
+        if(dest)preview(source.id,{target:s.id});
+        else picker(s,()=>picker());
+      }
+      let exact;
+      const next=button(dest?'预览':'下一步',()=>select(exact),'fm-outline');
+      line.append(input,next);
+      body.append(line,heading,list);
+      input.focus();
+      function search(immediate=false){
+        stop?.();
+        const token=++generation;
+        const id=parseId(input.value),query=id||input.value.trim();
+        next.disabled=true;
+        exact=null;
+        list.replaceChildren();
+        if(id===source?.id){heading.textContent='来源与主对话不能相同。';return;}
+        if(!id&&/codex:\/\/threads\//i.test(query)){heading.textContent='请粘贴一个完整的会话链接。';return;}
+        heading.textContent='正在查找会话…';
+        async function page(offset=0){
+          if(!live()||token!==generation)return;
+          try{
+            const {items,total}=await call('listLocal',{query,exclude:source?.id,offset});
+            if(!live()||token!==generation)return;
+            heading.textContent=`${query?'匹配会话':'本地会话'} · ${total}`;
+            if(id&&items.length===1&&items[0].id===id){
+              exact=items[0];
+              next.disabled=false;
+            }
+            if(!total)list.append(node('div','fm-sub','没有匹配的会话。'));
+            for(const s of items){
+              const detail=[short(s.id),s.id===active?'当前会话':'',s.id===source?.original?'原主对话':'',
+                s.updatedAt?date(s.updatedAt<1e11?s.updatedAt*1000:s.updatedAt):''].filter(Boolean).join(' · ');
+              const row=recordRow(s.title,detail,()=>select(s),dest?'merge':'branch');
+              row.title=`${s.title} · ${s.id}`;
+              list.append(row);
+            }
+            const count=offset+items.length;
+            if(items.length&&count<total){
+              const more=button(`查看更多（剩余 ${total-count} 条）`,()=>{more.remove();page(count);},'fm-outline');
+              list.append(more);
+            }
+          }catch(e){
+            if(live()&&token===generation)heading.textContent=failure(e);
+          }
+        }
+        if(immediate||id)page();else stop=ctx.setTimeout(()=>page(),140);
+      }
+      input.oninput=()=>search();
+      input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&!next.disabled)next.click();};
+      search(true);
+    }
     async function choose() {
       if(disposed)return;
       if(working){ctx.toast('合回操作仍在处理，请稍后查看记录。');return;}
@@ -341,7 +430,7 @@ codexPlus.extension({
       line.append(input,next);
       const list=node('div','fm-list'),heading=node('div','fm-summary','关联会话');
       const note=node('div','fm-note');
-      body.append(line,heading,list,note);
+      body.append(sourceTabs(false),line,heading,list,note);
       input.focus();
       let sessions=[],jobs=[];
       const active=current();
@@ -382,36 +471,46 @@ codexPlus.extension({
         paint();
       } catch(e) { if(live())list.replaceChildren(node('div','fm-problem',failure(e))); }
     }
-    async function preview(source,full=true,asNative=false,restore=false,snapshot=null) {
+    async function preview(source,{target,full=true,asNative=false,restore=false,snapshot}={}) {
       if(working||disposed)return;
       const load=frame('合回主对话',choose);
       load.body.append(node('div','fm-sub','正在核对来源和主对话…'));
       try {
-        const p=snapshot??await readTranscript('preview',{source,full,restore},load.live);
+        const p=snapshot??await readTranscript('preview',{source,target,full,restore,allowChoice:true},load.live);
         if(!load.live())return;
+        if(p.needsTarget)return picker({id:source,title:p.sourceTitle},choose);
+        if(target&&target!==p.target)throw Error('主对话已改变，请重新选择。');
+        target=p.target;
         if(!snapshot&&p.appendError&&p.native)asNative=true;
         if(asNative&&!p.native)throw Error(p.nativeError||'历史已改变，请重新预览。');
         if(restore&&!p.native?.restore)throw Error('未能核对原上下文，请重新预览。');
-        const {body,foot}=frame(restore?'补全原生回合':'预览合回',restore?()=>preview(source):choose,true);
-        const linked=p.kind==='link';
+        const custom=p.kind==='custom',linked=p.kind==='link';
+        const from={id:source,title:p.sourceTitle,original:p.original};
+        const again=()=>preview(source,{target,full,asNative,restore,snapshot:p});
+        const change=()=>picker(from,again);
+        const {body,foot}=frame(restore?'补全原生回合':'预览合回',
+          restore?()=>preview(source,{target}):custom?()=>picker(from,()=>picker()):choose,true);
         if(p.native&&!restore&&!p.blocked){
           const modes=node('div','fm-modes');
           modes.setAttribute('role','group');
           modes.setAttribute('aria-label','合回方式');
           for(const [value,label] of [[false,'上下文追加'],[true,'原生合并']]){
-            const tab=button(label,()=>{if(value!==asNative)preview(source,true,value,false,p);});
+            const tab=button(label,()=>{if(value!==asNative)preview(source,{target,asNative:value,snapshot:p});});
             tab.setAttribute('aria-pressed',String(value===asNative));
             modes.append(tab);
           }
           body.append(modes);
         }
-        body.append(session(linked?'新会话':'分支',p.source,p.sourceTitle,linked?'link':'branch'),session('主对话',p.target,p.targetTitle,'merge'));
+        body.append(session(custom?'来源':linked?'新会话':'分支',p.source,p.sourceTitle,linked?'link':'branch'),
+          session('主对话',p.target,p.targetTitle,'merge',change));
         if(p.blocked){
           body.append(node('div','fm-problem fm-version',p.blocked));
           foot.append(button('返回列表',choose),button('查看队列',queueScreen,'fm-primary','list'));
           return;
         }
         if(linked)body.append(node('div','fm-note','链接续聊 · 目标来自新会话首条消息中的对话链接。'));
+        if(custom)body.append(node('div','fm-note',p.relation==='fork'?
+          '自定义主对话 · 仅合并分支新增内容，不复制父对话历史。':'自定义主对话 · 仅本次使用，不改变原有会话关系。'));
         const n=p.messages.length,v=p.revision;
         if(p.appendError)body.append(node('div',asNative?'fm-note':'fm-problem fm-version',p.appendError+
           (asNative?'已选择原生合并，内容未截断。':full&&(p.media||p.tools)?'可取消勾选工具和图片，仅预览文字。':'')));
@@ -443,7 +542,7 @@ codexPlus.extension({
             notes.push(`主对话${p.native.targetSegments>1?'末段':''} ${mib} MiB，备份和临时文件合计约需 ${Math.ceil(mib*2/1024*10)/10} GiB 可用空间。`);
           }
           if(notes.length)body.append(node('div','fm-note',notes.join(' ')));
-        }else if(p.media||p.tools)body.append(option(`包含工具调用和结果（${p.tools||0} 次）、图片（${p.media||0} 张）`,full,on=>preview(source,on)));
+        }else if(p.media||p.tools)body.append(option(`包含工具调用和结果（${p.tools||0} 次）、图片（${p.media||0} 张）`,full,on=>preview(source,{target,full:on})));
         const rich=full&&(p.media||p.tools);
         const users=p.messages.filter(m=>m.role==='user').length;
         const assistant=p.messages.filter(m=>m.role==='assistant').length;
@@ -460,14 +559,15 @@ codexPlus.extension({
         if(p.nativeError)body.append(node('div','fm-note',`原生合并不可用：${p.nativeError}`));
         if(!asNative&&p.appendError){
           foot.append(button('关闭',close));
-          if(p.native)foot.append(button('预览原生合并',()=>preview(source,true,true,false,p),'fm-primary','merge'));
+          if(p.native)foot.append(button('预览原生合并',()=>preview(source,{target,asNative:true,snapshot:p}),'fm-primary','merge'));
           return;
         }
         let reviewed=false;
         const confirm=button(restore?'安排原生补全':asNative?'安排原生合并':`确认合回 ${n} 条`,()=>asNative?enqueue(p,reviewed):commit(p,reviewed),'fm-primary','merge');
-        if(n&&(v?.other||asNative)){
+        if(n&&(v?.other||asNative||custom)){
           confirm.disabled=true;
-          const label=asNative?(v?.other?'已核对上述末轮，同意备份并替换主对话历史':'已核对目标，同意备份并替换主对话历史'):'已与来源会话核对，保留上面显示的末轮';
+          const label=custom?`${v?.other?'已核对末轮，':''}确认合并至 ${short(target)}${asNative?'，同意备份并替换主对话历史':''}`:
+            asNative?(v?.other?'已核对上述末轮，同意备份并替换主对话历史':'已核对目标，同意备份并替换主对话历史'):'已与来源会话核对，保留上面显示的末轮';
           foot.append(option(label,false,on=>{
             reviewed=on;
             confirm.disabled=!on||!!v?.other&&!v.turn;
@@ -475,12 +575,12 @@ codexPlus.extension({
         }
         foot.append(button(n?'取消':'关闭',close));
         if(n)foot.append(confirm);
-        else if(p.canRestore)foot.append(button('预览原生补全',()=>preview(source,true,true,true),'fm-primary','merge'));
+        else if(p.canRestore)foot.append(button('预览原生补全',()=>preview(source,{target,asNative:true,restore:true}),'fm-primary','merge'));
         else if(slot)refresh().catch(()=>{});
       } catch(e) {
         if(!load.live())return;
-        errorScreen(e,()=>preview(source,full));
-        if(full&&failure(e).includes('单次'))dig.querySelector('.fm-foot').append(button('仅预览文字',()=>preview(source,false),'fm-outline'));
+        errorScreen(e,()=>preview(source,{target,full}),null,()=>picker({id:source},choose));
+        if(full&&failure(e).includes('单次'))dig.querySelector('.fm-foot').append(button('仅预览文字',()=>preview(source,{target,full:false}),'fm-outline'));
       }
     }
     async function enqueue(p,reviewed){
@@ -491,6 +591,7 @@ codexPlus.extension({
       load.body.append(node('div','fm-sub','核对来源版本和主对话…'));
       try{
         const job=await call('scheduleNative',{source:p.source,target:p.target,key:p.native.key,restore:!!p.native.restore,
+          confirmedTarget:p.kind==='custom'?p.target:undefined,
           confirmedTurn:p.revision?.other?p.revision.turn:null,acceptBackup:true});
         working=false;
         if(!load.live()){if(!disposed)ctx.toast(label+'已排队，可在任务队列中取消。');return;}
@@ -504,17 +605,18 @@ codexPlus.extension({
           button('继续添加',choose,'fm-outline'),button('完成',close,'fm-primary'));
       }catch(e){
         working=false;
-        if(load.live())errorScreen(e,()=>preview(p.source,true,true,!!p.native.restore),p);
+        if(load.live())errorScreen(e,()=>preview(p.source,{target:p.target,asNative:true,restore:!!p.native.restore}),p);
         else if(!disposed)ctx.toast(failure(e),{type:'error'});
       }
     }
     async function commit(p,reviewed) {
-      if(working||disposed)return;
+      if(working||disposed||p.kind==='custom'&&!reviewed)return;
       working=true;
       const load=frame('正在合回');
       load.body.append(node('div','fm-sub','正在核对主对话并逐条确认写入结果…'));
       try {
-        const record=await call('commit',{source:p.source,target:p.target,key:p.key,full:p.full,confirmedTurn:reviewed?p.revision.turn:null});
+        const record=await call('commit',{source:p.source,target:p.target,key:p.key,full:p.full,
+          confirmedTarget:p.kind==='custom'?p.target:undefined,confirmedTurn:p.revision?.other&&reviewed?p.revision.turn:null});
         working=false;
         if(disposed)return;
         entries=entries.filter(r=>r.key!==record.key).concat(record);
@@ -527,7 +629,7 @@ codexPlus.extension({
         foot.append(button('查看记录',()=>showRecord(record),'fm-outline'),button('完成',close,'fm-primary'));
       } catch(e) {
         working=false;
-        if(load.live())errorScreen(e,()=>preview(p.source,p.full),p);
+        if(load.live())errorScreen(e,()=>preview(p.source,{target:p.target,full:p.full}),p);
         else if(!disposed)ctx.toast(failure(e),{type:'error'});
       }
     }

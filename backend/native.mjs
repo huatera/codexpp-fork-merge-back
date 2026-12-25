@@ -158,6 +158,24 @@ function patchMismatch(input,output){
   return false;
 }
 
+// An empty @@ block followed by another file header is rejected by the
+// parser before a FileChange starts. Match the one-based line and diagnostic
+// verbatim; a generic failure string is not evidence for this exception.
+const invalidHunk='apply_patch verification failed: invalid hunk';
+function emptyUpdateHunk(input,output){
+  const match=/^ at line ([1-9]\d*), Unexpected line found in update hunk: /.exec(output.slice(invalidHunk.length));
+  if(!match)return false;
+  const lines=input.replaceAll('\r\n','\n').trimEnd().split('\n');
+  const i=Number(match[1])-1;
+  if(i<3||i>=lines.length-1||lines[0]!=='*** Begin Patch'||lines.at(-1)!=='*** End Patch'||
+    !/^@@(?: .*)?$/.test(lines[i-1])||!/^\*\*\* (?:Update|Add|Delete) File: \S/.test(lines[i]))return false;
+  let parent=i-2;
+  while(parent>0&&!lines[parent].startsWith('*** '))parent--;
+  if(!/^\*\*\* Update File: \S/.test(lines[parent]))return false;
+  return output.replace(/\r?\n$/,'')===invalidHunk+match[0]+
+    `'${lines[i]}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)`;
+}
+
 function absentActivity(m,p,result,frame,f,group){
   if(p.type==='custom_tool_call'&&p.name==='apply_patch'&&
     (!m.originalNamespace||m.originalNamespace==='functions')&&result?.type==='custom_tool_call_output'&&
@@ -165,7 +183,9 @@ function absentActivity(m,p,result,frame,f,group){
     const [out]=group.find(([,item])=>item===result)??[];
     check(out&&out.item.call_id===m.item.call_id&&f.start.ordinal<m.ordinal&&m.ordinal<out.ordinal&&
       out.ordinal<f.end.ordinal&&!f.startedPatches?.has(m.item.call_id),'无法核对补丁校验结果与原生卡片。');
-    if(frame.status==='failed'||patchMismatch(p.input,result.output))return 'patch';
+    if(result.output.startsWith(invalidHunk)){
+      if(emptyUpdateHunk(p.input,result.output))return 'patch';
+    }else if(frame.status==='failed'||patchMismatch(p.input,result.output))return 'patch';
   }
   if(frame.status==='failed'&&builtin(p,'exec_command')&&runningSession(result))return 'process';
 }
@@ -595,6 +615,9 @@ export function nativeBatch({src,dst,tail,items,prior,missing,unpaired,media,con
           continue;
         }
         const result=resultById.get(p.call_id);
+        if(clock&&p.type==='custom_tool_call'&&p.name==='apply_patch'&&
+          (!m.originalNamespace||m.originalNamespace==='functions')&&typeof result?.output==='string'&&
+          result.output.startsWith(invalidHunk))throw Error('补丁格式校验失败与原生工具卡片冲突，未写入。');
         if(blockedCommand(p,result)){
           check(!clock,'被策略拒绝的命令存在执行卡片，未写入。');
           exceptions.push({id:m.item.call_id,turn:original,reason:'blocked'});

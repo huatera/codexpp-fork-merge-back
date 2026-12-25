@@ -21,6 +21,7 @@ export async function schedule(dir,home,record,confirmedTurn){
   const job={key:record.key,source:record.source,target:record.target,confirmedTurn:confirmedTurn||null,
     time:Date.now(),home:await homeKey(home),version:1,restore:!!record.native?.context,
     before:record.before,checkpoint:record.checkpoint,bytes:record.offset};
+  if(record.confirmedTarget)job.confirmedTarget=record.confirmedTarget;
   return enqueue(dir,job);
 }
 

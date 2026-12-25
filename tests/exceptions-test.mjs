@@ -3,7 +3,7 @@ import {bundle,richTool} from '../backend/items.mjs';
 import {capture,nativeBatch} from '../backend/native.mjs';
 
 function plan({failed=true,patch=true,namespace,output,late=false,wrongTurn=false,wrongThread=false,wrongPid=false,missing=false,args='{}',
-  input='fixture',started=false,after=false,interrupted=false}={}){
+  input='fixture',started=false,completed=false,after=false,interrupted=false}={}){
   const frames=new Map(),meta={history_mode:'paginated'},turn='turn',tail=[];
   let ordinal=0;
   function event(type,item,extra={}){
@@ -20,6 +20,7 @@ function plan({failed=true,patch=true,namespace,output,late=false,wrongTurn=fals
   tool(patch?{call_id,namespace,type:'custom_tool_call',name:'apply_patch',input}:
     {call_id,namespace,type:'function_call',name:'exec_command',arguments:args});
   if(started)event('item_started',{id:call_id,type:'FileChange'});
+  if(completed)event('item_completed',{id:call_id,type:'FileChange',status:'completed'});
   if(after)event('task_complete');
   if(!missing)tool({call_id,type:patch?'custom_tool_call_output':'function_call_output',output:output??(patch?
     'apply_patch verification failed: no match':
@@ -72,6 +73,43 @@ const invalidPatches=[
 ];
 for(const change of invalidPatches)assert.throws(()=>plan({...mismatch,...change}),/原生|卡片|不完整/);
 console.log(`PASS: patch preflight failure kept without a fake file card; ${invalidPatches.length} invalid cases rejected`);
+
+const empty={
+  failed:false,
+  input:'*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n@@\n*** Update File: b.txt\n@@\n+next\n*** End Patch\n',
+  output:"apply_patch verification failed: invalid hunk at line 7, Unexpected line found in update hunk: '*** Update File: b.txt'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"
+};
+for(const change of [{},{interrupted:true},{failed:true},{namespace:'functions',input:empty.input.replaceAll('\n','\r\n'),output:empty.output+'\r\n'}]){
+  const options={...empty,...change};
+  const {native,exceptions,suffix}=plan(options);
+  assert.equal(native.turns[0].status,options.interrupted?'interrupted':options.failed?'failed':'completed');
+  assert.deepEqual(exceptions,[{turn:'turn',id:'call_1',reason:'patch'}]);
+  const payloads=suffix.toString().trimEnd().split('\n').map(line=>JSON.parse(line).payload);
+  assert(!payloads.some(p=>p.item?.type==='FileChange'));
+  const pair=payloads.filter(p=>p.call_id);
+  assert.equal(pair.length,2);
+  assert.equal(pair[0].call_id,pair[1].call_id);
+  assert.equal(pair[0].input,options.input);
+  assert.equal(pair[1].output,options.output);
+}
+const invalidHunks=[
+  {input:empty.input.replace('b.txt','c.txt')},{input:empty.input.replace('@@\n***','+line\n***')},
+  {input:empty.input.replace('Update File: a','Add File: a')},{input:empty.input.replace('*** End Patch','')},
+  {output:empty.output.replace('line 7','line 8')},{output:empty.output.replace('line 7','line 0')},
+  {output:empty.output.replace('line 7','line 99999')},{output:empty.output.replace('b.txt','wrong.txt')},
+  {output:empty.output+'\nSuccess. Updated the following files:\nM b.txt'},{output:empty.output.slice(0,-5)},
+  {input:empty.input.replace('a.txt','')},{output:empty.output.replace(' at line 7','')},
+  {output:'Success. Updated the following files:\nM a.txt'},{completed:true},
+  {namespace:'mcp__other'},{after:true},{started:true},{missing:true}
+];
+for(const state of [{},{interrupted:true},{failed:true}]){
+  for(const change of invalidHunks)assert.throws(()=>plan({...empty,...state,...change}),/原生|卡片|不完整/);
+}
+const success=plan({...empty,input:empty.input.replace('@@\n***','***'),started:true,completed:true,
+  output:'Success. Updated the following files:\nM a.txt\nM b.txt'});
+assert.deepEqual(success.exceptions,[]);
+assert.equal(success.native.turns[0].items.filter(([,type])=>type==='fileChange').length,1);
+console.log(`PASS: invalid update hunk kept without a card, ${invalidHunks.length} contradictory cases rejected`);
 
 const refusal=(word,why='blocked by policy')=>{
   const display='`"C:\\\\Test\\\\pwsh.exe" -NoProfile -Command '+word+'` rejected: '+why;
